@@ -1,0 +1,37 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Sensor
+ClassGuid   = {5175d334-c371-4806-b3ba-71fd53c9258d}
+Provider    = %ManufacturerName%
+DriverVer   = 11/28/2026,1.0.0.0
+CatalogFile = WinQcomSensors.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = WinQcomSensors_Inst, ACPI\SHNG0004
+
+[WinQcomSensors_Inst.NT]
+CopyFiles = WinQcomSensors_Copy
+
+[WinQcomSensors_Copy]
+WinQcomSensors.sys
+
+[WinQcomSensors_Inst.NT.Services]
+AddService = WinQcomSensors, 0x00000002, WinQcomSensors_Service
+
+[WinQcomSensors_Service]
+DisplayName    = %DeviceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\WinQcomSensors.sys
+
+[Strings]
+ManufacturerName = "WinSheng"
+DeviceDesc       = "Qualcomm SSC Sensor Hub & FPC1020 Fingerprint"
