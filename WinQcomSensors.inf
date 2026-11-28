@@ -3,7 +3,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Sensor
 ClassGuid   = {5175d334-c371-4806-b3ba-71fd53c9258d}
 Provider    = %ManufacturerName%
-DriverVer=01/01/2024,1.0.7.0
+DriverVer=01/01/2024,1.0.8.0
 CatalogFile = WinQcomSensors.cat
 PnpLockdown = 1
 

@@ -15,6 +15,29 @@
 #include "sm8550_mmio.h"
 #include "sm8550_tlmm.h"
 #include "winsheng_klog.h"
+#include "../ref_s23sensors/s23sns_pb.h"
+
+/* QSH/SEE SUID lookup encoder for ambient_light (ALS), accel, gyro, mag */
+static size_t sns_encode_suid_req(uint8_t *out, size_t cap, const char *data_type) {
+    uint8_t inner[64];
+    s23pb_writer iw;
+    s23pb_writer_init(&iw, inner, sizeof(inner));
+    size_t len = 0;
+    while (data_type[len]) len++;
+    s23pb_put_bytes(&iw, 1U, (const uint8_t *)data_type, len);
+    s23pb_put_bool(&iw, 2U, 1); /* register_updates */
+
+    s23pb_writer ow;
+    s23pb_writer_init(&ow, out, cap);
+    size_t m = 0;
+    s23pb_submsg_begin(&ow, 1U, &m);
+    s23pb_put_fixed64(&ow, 1U, 0xABABABABABABABABULL);
+    s23pb_put_fixed64(&ow, 2U, 0xABABABABABABABABULL);
+    s23pb_submsg_end(&ow, m);
+    s23pb_put_uint64(&ow, 2U, 512U); /* SNS_SUID_MSGID_SNS_SUID_REQ */
+    s23pb_put_bytes(&ow, 4U, inner, iw.pos);
+    return (ow.err == S23PB_OK) ? ow.pos : 0U;
+}
 
 #define IOCTL_SENSORS_GET_STATE     0x80002100U
 
@@ -159,11 +182,18 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 ext->started = TRUE;
 
                 klog_reset(&g_SnsLog);
-                klog_str(&g_SnsLog, "=== WinQcomSensors v1.0.7.0 (FPC1020 + Hall Lid/Tablet + SSC) ===\r\n");
+                klog_str(&g_SnsLog, "=== WinQcomSensors v1.0.8.0 (FPC1020 + Hall Lid/Tablet + QSH/SEE ALS/IMU) ===\r\n");
                 klog_str(&g_SnsLog, "TLMM_IRQ_CONNECT="); klog_hex32(&g_SnsLog, (uint32_t)irq_st);
                 klog_str(&g_SnsLog, " hall_lid_closed="); klog_u32(&g_SnsLog, ext->sample.hall_lid_closed ? 1U : 0U);
                 klog_str(&g_SnsLog, " hall_tablet="); klog_u32(&g_SnsLog, ext->sample.hall_tablet_mode ? 1U : 0U);
                 klog_str(&g_SnsLog, " fpc_irq="); klog_u32(&g_SnsLog, ext->sample.fpc_irq_level ? 1U : 0U);
+                klog_nl(&g_SnsLog);
+                uint8_t pb_als[96], pb_acc[96];
+                size_t als_len = sns_encode_suid_req(pb_als, sizeof(pb_als), "ambient_light");
+                size_t acc_len = sns_encode_suid_req(pb_acc, sizeof(pb_acc), "accel");
+                klog_str(&g_SnsLog, "QSH_SEE_PB: ambient_light_req_bytes="); klog_u32(&g_SnsLog, (uint32_t)als_len);
+                klog_str(&g_SnsLog, " accel_req_bytes="); klog_u32(&g_SnsLog, (uint32_t)acc_len);
+                klog_str(&g_SnsLog, " als_lux="); klog_u32(&g_SnsLog, ext->sample.als_lux);
                 klog_nl(&g_SnsLog);
                 klog_flush(&g_SnsLog, g_SnsLogPath);
             }
