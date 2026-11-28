@@ -1,11 +1,17 @@
 [Version]
 Signature   = "$WINDOWS NT$"
-Class       = Sensor
-ClassGuid   = {5175d334-c371-4806-b3ba-71fd53c9258d}
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %ManufacturerName%
-DriverVer=01/01/2024,1.0.8.0
+DriverVer   = 01/01/2024,1.0.9.0
 CatalogFile = WinQcomSensors.cat
 PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %ManufacturerName%
+
+[SourceDisksFiles]
+WinQcomSensors.sys = 1
 
 [DestinationDirs]
 DefaultDestDir = 13
@@ -34,4 +40,4 @@ ServiceBinary  = %13%\WinQcomSensors.sys
 
 [Strings]
 ManufacturerName = "WinSheng"
-DeviceDesc       = "Qualcomm SSC Sensor Hub & FPC1020 Fingerprint"
+DeviceDesc       = "Qualcomm SSC Sensor Hub (HID ALS + Accelerometer + FPC1020 + Hall)"
