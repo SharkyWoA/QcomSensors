@@ -25,12 +25,6 @@
 #define IOCTL_HID_SET_FEATURE       0x000B0191U
 #define IOCTL_HID_GET_INPUT_REPORT  0x000B01A2U
 
-typedef struct _HID_XFER_PACKET {
-    UCHAR *reportBuffer;
-    ULONG  reportBufferLen;
-    UCHAR  reportId;
-} HID_XFER_PACKET;
-
 /* Standard Microsoft HID Sensor Collection V2 Descriptor (HUTRR39b):
  *   Collection 1 (Report ID 1): Ambient Light Sensor (Usage 0x41 -> Illuminance Lux 0x04D1)
  *   Collection 2 (Report ID 2): 3D Accelerometer     (Usage 0x73 -> Accel X/Y/Z 0x0453..0x0455)
