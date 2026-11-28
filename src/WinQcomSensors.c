@@ -1,16 +1,21 @@
 /*
- * WinQcomSensors.c - Native Windows 11 ARM64 HID Sensor Collection + Interrupt-Driven
- * Hall Switches (Lid GPIO 171, Tablet GPIO 172) & FPC1020 Fingerprint (GPIO 40/41)
+ * WinQcomSensors.c - Native Windows 11 ARM64 HID Sensor Collection V2 (HUTRR39b)
+ * + Interrupt-Driven Hall Switches (Lid GPIO 171, Tablet GPIO 172) & FPC1020 (GPIO 40/41)
  * Driver for Xiaomi Pad 6S Pro (sheng, SM8550).
  *
- * Exposes standard USB HID Sensor Usage Page (0x20, HUTRR39b / SensorsHidClassDriver):
- *   - Report ID 1: Ambient Light Sensor (ALS / 亮度传感器, Usage 0x41, Illuminance Lux 0x04D1)
- *   - Report ID 2: 3D Accelerometer (Usage 0x73, X/Y/Z 0x0453/0x0454/0x0455)
- * Plus:
- *   - TLMM Summary Shared Interrupt (GSIV 240) for FPC1020 + Hall Lid/Tablet (ZERO polling)
+ * Strictly conforms to Microsoft HID Sensors Usages (HUTRR39b / SensorsHidClassDriver.inf):
+ *   - Collection 1 (Report ID 1): Ambient Light Sensor (亮度传感器 / ALS, Usage 0x41)
+ *       Feature: Connection Type (1..3 Named Array), Reporting State (1..6 Named Array),
+ *                Power State (1..6 Named Array), Sensor State (1..6 Named Array),
+ *                32-bit Report Interval (0x030E, ms), 16-bit Change Sensitivity Abs (0x030F)
+ *       Input:   Sensor State (1..6 Named Array), Sensor Event (1..5 Named Array),
+ *                Illuminance (0x04D1, uint32 Lux, 0..100000)
+ *   - Collection 2 (Report ID 2): 3D Accelerometer (Usage 0x73)
+ *       Feature: Same standard HUTRR39b sensor properties
+ *       Input:   Sensor State, Sensor Event, Acceleration Axis X/Y/Z (0x0453..0x0455, milli-G)
+ *   - Hardware Interrupts: TLMM Summary Shared Interrupt (GSIV 240) for FPC1020 + Hall Lid/Tablet
  *   - QSH/SEE Protobuf SUID lookup encoder (s23sns_pb.h) for "ambient_light" & "accel"
- *   - Proper WDM IRP_MJ_POWER (PoStartNextPowerIrp + PoCallDriver) for Modern Standby S0ix
- *   - Write-through diagnostics to C:\Users\Public\winsheng_sensors.log
+ *   - Proper WDM IRP_MJ_POWER (PoStartNextPowerIrp + PoCallDriver)
  */
 #include "win_hid_irq.h"
 #include "sm8550_mmio.h"
@@ -19,61 +24,120 @@
 #include "../ref_s23sensors/s23sns_pb.h"
 
 #define SNS_VENDOR_ID               0x2717U /* Xiaomi */
-#define SNS_PRODUCT_ID              0x5854U /* Sheng Sensors (ALS + IMU + Hall + FPC) */
+#define SNS_PRODUCT_ID              0x5854U /* Sheng Sensors */
 
-#define IOCTL_HID_GET_FEATURE       0x000B0192U
-#define IOCTL_HID_SET_FEATURE       0x000B0191U
 #define IOCTL_HID_GET_INPUT_REPORT  0x000B01A2U
 
-/* Standard Microsoft HID Sensor Collection V2 Descriptor (HUTRR39b):
- *   Collection 1 (Report ID 1): Ambient Light Sensor (Usage 0x41 -> Illuminance Lux 0x04D1)
- *   Collection 2 (Report ID 2): 3D Accelerometer     (Usage 0x73 -> Accel X/Y/Z 0x0453..0x0455)
- */
+/* HUTRR39b 1-based selector indices matching the Logical Collections below */
+#define SNS_CONN_INTEGRATED         1U
+#define SNS_RPT_ALL_EVENTS          2U
+#define SNS_PWR_D0_FULL             2U
+#define SNS_STATE_READY             2U
+#define SNS_EVENT_DATA_UPDATED      3U
+
+/* Exact HUTRR39b / Microsoft SensorsHidClassDriver HID Report Descriptor */
 static const uint8_t g_SnsReportDesc[] = {
     /* ===== Collection 1: Ambient Light Sensor (亮度传感器) ===== */
     0x05, 0x20,             /* Usage Page (Sensors) */
     0x09, 0x41,             /* Usage (Light: Ambient Light) */
     0xA1, 0x01,             /* Collection (Application) */
     0x85, 0x01,             /*   Report ID (1) */
-    /* Feature Report (Report ID 1): 7 bytes payload */
+
+    /* Feature Report (Report ID 1): 10 bytes payload */
     0x0A, 0x09, 0x03,       /*   Usage (Property: Sensor Connection Type) */
-    0x15, 0x00, 0x25, 0x02, /*   Logical Min 0, Max 2 (0=Integrated) */
-    0x75, 0x08, 0x95, 0x01, /*   Report Size 8, Count 1 */
-    0xB1, 0x03,             /*   Feature (Const, Var, Abs) */
+    0xA1, 0x02,             /*   Collection (Logical) */
+    0x0A, 0x30, 0x08,       /*     Usage (Connection Type: PC Integrated) */
+    0x0A, 0x31, 0x08,       /*     Usage (Connection Type: PC Attached) */
+    0x0A, 0x32, 0x08,       /*     Usage (Connection Type: PC External) */
+    0x15, 0x01, 0x25, 0x03, /*     Logical Min (1), Max (3) */
+    0x75, 0x08, 0x95, 0x01, /*     Report Size (8), Count (1) */
+    0xB1, 0x00,             /*     Feature (Data, Ary, Abs) */
+    0xC0,                   /*   End Collection */
+
     0x0A, 0x16, 0x03,       /*   Usage (Property: Reporting State) */
-    0x15, 0x00, 0x25, 0x05, /*   Logical Min 0, Max 5 (1=All Events) */
+    0xA1, 0x02,             /*   Collection (Logical) */
+    0x0A, 0x40, 0x08,       /*     Usage (Reporting State: No Events) */
+    0x0A, 0x41, 0x08,       /*     Usage (Reporting State: All Events) */
+    0x0A, 0x42, 0x08,       /*     Usage (Reporting State: Threshold Events) */
+    0x0A, 0x43, 0x08,       /*     Usage (Reporting State: Wake On No Events) */
+    0x0A, 0x44, 0x08,       /*     Usage (Reporting State: Wake On All Events) */
+    0x0A, 0x45, 0x08,       /*     Usage (Reporting State: Wake On Threshold Events) */
+    0x15, 0x01, 0x25, 0x06,
     0x75, 0x08, 0x95, 0x01,
-    0xB1, 0x02,             /*   Feature (Data, Var, Abs) */
+    0xB1, 0x00,             /*     Feature (Data, Ary, Abs) */
+    0xC0,
+
     0x0A, 0x19, 0x03,       /*   Usage (Property: Power State) */
-    0x15, 0x00, 0x25, 0x05, /*   Logical Min 0, Max 5 (1=D0 Full Power) */
+    0xA1, 0x02,
+    0x0A, 0x50, 0x08,       /*     Power State: Undefined */
+    0x0A, 0x51, 0x08,       /*     Power State: D0 Full Power */
+    0x0A, 0x52, 0x08,       /*     Power State: D1 Low Power */
+    0x0A, 0x53, 0x08,       /*     Power State: D2 Standby Power with Wake */
+    0x0A, 0x54, 0x08,       /*     Power State: D3 Sleep with Wake */
+    0x0A, 0x55, 0x08,       /*     Power State: D4 Power Off */
+    0x15, 0x01, 0x25, 0x06,
     0x75, 0x08, 0x95, 0x01,
-    0xB1, 0x02,             /*   Feature (Data, Var, Abs) */
+    0xB1, 0x00,
+    0xC0,
+
     0x0A, 0x01, 0x02,       /*   Usage (Event: Sensor State) */
-    0x15, 0x00, 0x25, 0x06, /*   Logical Min 0, Max 6 (1=Ready) */
+    0xA1, 0x02,
+    0x0A, 0x00, 0x08,       /*     Sensor State: Undefined */
+    0x0A, 0x01, 0x08,       /*     Sensor State: Ready */
+    0x0A, 0x02, 0x08,       /*     Sensor State: Not Available */
+    0x0A, 0x03, 0x08,       /*     Sensor State: No Data */
+    0x0A, 0x04, 0x08,       /*     Sensor State: Initializing */
+    0x0A, 0x05, 0x08,       /*     Sensor State: Access Denied */
+    0x15, 0x01, 0x25, 0x06,
     0x75, 0x08, 0x95, 0x01,
+    0xB1, 0x00,
+    0xC0,
+
+    0x0A, 0x0E, 0x03,       /*   Usage (Property: Report Interval, uint32 ms) */
+    0x15, 0x00,
+    0x27, 0xFF, 0xFF, 0xFF, 0x7F,
+    0x75, 0x20, 0x95, 0x01,
+    0x55, 0x00,
     0xB1, 0x02,             /*   Feature (Data, Var, Abs) */
-    0x0A, 0x0E, 0x03,       /*   Usage (Property: Report Interval, ms) */
-    0x15, 0x00, 0x26, 0xFF, 0xFF,
+
+    0x0A, 0xD1, 0x14,       /*   Usage (Data Field: Illuminance | Mod: Change Sensitivity Abs) */
+    0x15, 0x00,
+    0x26, 0xFF, 0xFF,
     0x75, 0x10, 0x95, 0x01,
+    0x55, 0x00,
     0xB1, 0x02,             /*   Feature (Data, Var, Abs) */
-    0x0A, 0x0F, 0x03,       /*   Usage (Property: Change Sensitivity Abs) */
-    0x15, 0x00, 0x26, 0xFF, 0xFF,
-    0x75, 0x10, 0x95, 0x01,
-    0xB1, 0x02,             /*   Feature (Data, Var, Abs) */
+
     /* Input Report (Report ID 1): 6 bytes payload */
     0x0A, 0x01, 0x02,       /*   Usage (Event: Sensor State) */
-    0x15, 0x00, 0x25, 0x06,
+    0xA1, 0x02,
+    0x0A, 0x00, 0x08,
+    0x0A, 0x01, 0x08,
+    0x0A, 0x02, 0x08,
+    0x0A, 0x03, 0x08,
+    0x0A, 0x04, 0x08,
+    0x0A, 0x05, 0x08,
+    0x15, 0x01, 0x25, 0x06,
     0x75, 0x08, 0x95, 0x01,
-    0x81, 0x02,             /*   Input (Data, Var, Abs) */
+    0x81, 0x00,             /*     Input (Data, Ary, Abs) */
+    0xC0,
+
     0x0A, 0x02, 0x02,       /*   Usage (Event: Sensor Event) */
-    0x15, 0x00, 0x25, 0x05,
+    0xA1, 0x02,
+    0x0A, 0x10, 0x08,       /*     Sensor Event: Unknown */
+    0x0A, 0x11, 0x08,       /*     Sensor Event: State Changed */
+    0x0A, 0x12, 0x08,       /*     Sensor Event: Property Changed */
+    0x0A, 0x13, 0x08,       /*     Sensor Event: Data Updated */
+    0x0A, 0x14, 0x08,       /*     Sensor Event: Poll Response */
+    0x15, 0x01, 0x25, 0x05,
     0x75, 0x08, 0x95, 0x01,
-    0x81, 0x02,             /*   Input (Data, Var, Abs) */
+    0x81, 0x00,
+    0xC0,
+
     0x0A, 0xD1, 0x04,       /*   Usage (Data Field: Illuminance, Lux) */
     0x55, 0x00,             /*   Unit Exponent (0 -> 1 Lux) */
     0x15, 0x00,             /*   Logical Min (0) */
     0x27, 0xA0, 0x86, 0x01, 0x00, /* Logical Max (100000 Lux) */
-    0x75, 0x20, 0x95, 0x01, /*   Report Size 32, Count 1 */
+    0x75, 0x20, 0x95, 0x01, /*   Report Size (32), Count (1) */
     0x81, 0x02,             /*   Input (Data, Var, Abs) */
     0xC0,                   /* End Collection */
 
@@ -82,49 +146,84 @@ static const uint8_t g_SnsReportDesc[] = {
     0x09, 0x73,             /* Usage (Motion: Accelerometer 3D) */
     0xA1, 0x01,             /* Collection (Application) */
     0x85, 0x02,             /*   Report ID (2) */
-    /* Feature Report (Report ID 2): 7 bytes payload */
-    0x0A, 0x09, 0x03,       /*   Usage (Property: Sensor Connection Type) */
-    0x15, 0x00, 0x25, 0x02,
+
+    0x0A, 0x09, 0x03,
+    0xA1, 0x02,
+    0x0A, 0x30, 0x08, 0x0A, 0x31, 0x08, 0x0A, 0x32, 0x08,
+    0x15, 0x01, 0x25, 0x03,
     0x75, 0x08, 0x95, 0x01,
-    0xB1, 0x03,
-    0x0A, 0x16, 0x03,       /*   Usage (Property: Reporting State) */
-    0x15, 0x00, 0x25, 0x05,
+    0xB1, 0x00,
+    0xC0,
+
+    0x0A, 0x16, 0x03,
+    0xA1, 0x02,
+    0x0A, 0x40, 0x08, 0x0A, 0x41, 0x08, 0x0A, 0x42, 0x08,
+    0x0A, 0x43, 0x08, 0x0A, 0x44, 0x08, 0x0A, 0x45, 0x08,
+    0x15, 0x01, 0x25, 0x06,
     0x75, 0x08, 0x95, 0x01,
+    0xB1, 0x00,
+    0xC0,
+
+    0x0A, 0x19, 0x03,
+    0xA1, 0x02,
+    0x0A, 0x50, 0x08, 0x0A, 0x51, 0x08, 0x0A, 0x52, 0x08,
+    0x0A, 0x53, 0x08, 0x0A, 0x54, 0x08, 0x0A, 0x55, 0x08,
+    0x15, 0x01, 0x25, 0x06,
+    0x75, 0x08, 0x95, 0x01,
+    0xB1, 0x00,
+    0xC0,
+
+    0x0A, 0x01, 0x02,
+    0xA1, 0x02,
+    0x0A, 0x00, 0x08, 0x0A, 0x01, 0x08, 0x0A, 0x02, 0x08,
+    0x0A, 0x03, 0x08, 0x0A, 0x04, 0x08, 0x0A, 0x05, 0x08,
+    0x15, 0x01, 0x25, 0x06,
+    0x75, 0x08, 0x95, 0x01,
+    0xB1, 0x00,
+    0xC0,
+
+    0x0A, 0x0E, 0x03,       /*   Report Interval (uint32 ms) */
+    0x15, 0x00,
+    0x27, 0xFF, 0xFF, 0xFF, 0x7F,
+    0x75, 0x20, 0x95, 0x01,
+    0x55, 0x00,
     0xB1, 0x02,
-    0x0A, 0x19, 0x03,       /*   Usage (Property: Power State) */
-    0x15, 0x00, 0x25, 0x05,
-    0x75, 0x08, 0x95, 0x01,
-    0xB1, 0x02,
-    0x0A, 0x01, 0x02,       /*   Usage (Event: Sensor State) */
-    0x15, 0x00, 0x25, 0x06,
-    0x75, 0x08, 0x95, 0x01,
-    0xB1, 0x02,
-    0x0A, 0x0E, 0x03,       /*   Usage (Property: Report Interval) */
-    0x15, 0x00, 0x26, 0xFF, 0xFF,
+
+    0x0A, 0x52, 0x14,       /*   Acceleration | Mod: Change Sensitivity Abs */
+    0x15, 0x00,
+    0x26, 0xFF, 0xFF,
     0x75, 0x10, 0x95, 0x01,
+    0x55, 0x0D,             /*   Unit Exponent (-3 -> milli-G) */
     0xB1, 0x02,
-    0x0A, 0x0F, 0x03,       /*   Usage (Property: Change Sensitivity Abs) */
-    0x15, 0x00, 0x26, 0xFF, 0xFF,
-    0x75, 0x10, 0x95, 0x01,
-    0xB1, 0x02,
+
     /* Input Report (Report ID 2): 8 bytes payload */
-    0x0A, 0x01, 0x02,       /*   Usage (Event: Sensor State) */
-    0x15, 0x00, 0x25, 0x06,
+    0x0A, 0x01, 0x02,
+    0xA1, 0x02,
+    0x0A, 0x00, 0x08, 0x0A, 0x01, 0x08, 0x0A, 0x02, 0x08,
+    0x0A, 0x03, 0x08, 0x0A, 0x04, 0x08, 0x0A, 0x05, 0x08,
+    0x15, 0x01, 0x25, 0x06,
     0x75, 0x08, 0x95, 0x01,
-    0x81, 0x02,
-    0x0A, 0x02, 0x02,       /*   Usage (Event: Sensor Event) */
-    0x15, 0x00, 0x25, 0x05,
+    0x81, 0x00,
+    0xC0,
+
+    0x0A, 0x02, 0x02,
+    0xA1, 0x02,
+    0x0A, 0x10, 0x08, 0x0A, 0x11, 0x08, 0x0A, 0x12, 0x08,
+    0x0A, 0x13, 0x08, 0x0A, 0x14, 0x08,
+    0x15, 0x01, 0x25, 0x05,
     0x75, 0x08, 0x95, 0x01,
-    0x81, 0x02,
+    0x81, 0x00,
+    0xC0,
+
     0x55, 0x0D,             /*   Unit Exponent (-3 -> milli-G) */
     0x16, 0x00, 0x80,       /*   Logical Min (-32768) */
     0x26, 0xFF, 0x7F,       /*   Logical Max (32767) */
     0x75, 0x10, 0x95, 0x01,
-    0x0A, 0x53, 0x04,       /*   Usage (Acceleration Axis X) */
+    0x0A, 0x53, 0x04,       /*   Acceleration Axis X */
     0x81, 0x02,
-    0x0A, 0x54, 0x04,       /*   Usage (Acceleration Axis Y) */
+    0x0A, 0x54, 0x04,       /*   Acceleration Axis Y */
     0x81, 0x02,
-    0x0A, 0x55, 0x04,       /*   Usage (Acceleration Axis Z) */
+    0x0A, 0x55, 0x04,       /*   Acceleration Axis Z */
     0x81, 0x02,
     0xC0                    /* End Collection */
 };
@@ -134,7 +233,6 @@ static const HID_DESCRIPTOR g_SnsHidDesc = {
     { { 0x22, (USHORT)sizeof(g_SnsReportDesc) } }
 };
 
-/* QSH/SEE SUID lookup encoder for ambient_light (ALS), accel, gyro, mag */
 static size_t sns_encode_suid_req(uint8_t *out, size_t cap, const char *data_type) {
     uint8_t inner[64];
     s23pb_writer iw;
@@ -151,32 +249,33 @@ static size_t sns_encode_suid_req(uint8_t *out, size_t cap, const char *data_typ
     s23pb_put_fixed64(&ow, 1U, 0xABABABABABABABABULL);
     s23pb_put_fixed64(&ow, 2U, 0xABABABABABABABABULL);
     s23pb_submsg_end(&ow, m);
-    s23pb_put_uint64(&ow, 2U, 512U); /* SNS_SUID_MSGID_SNS_SUID_REQ */
+    s23pb_put_uint64(&ow, 2U, 512U);
     s23pb_put_bytes(&ow, 4U, inner, iw.pos);
     return (ow.err == S23PB_OK) ? ow.pos : 0U;
 }
 
-typedef struct __attribute__((packed)) _ALS_FEATURE {
-    uint8_t  report_id;      /* 1 */
-    uint8_t  conn_type;      /* 0 = Integrated */
-    uint8_t  report_state;   /* 1 = All Events */
-    uint8_t  power_state;    /* 1 = D0 Full Power */
-    uint8_t  sensor_state;   /* 1 = Ready */
-    uint16_t interval_ms;    /* 200 ms */
-    uint16_t sensitivity;    /* 5 Lux */
-} ALS_FEATURE;
+typedef struct __attribute__((packed)) _SNS_FEATURE {
+    uint8_t  report_id;      /* 1 or 2 */
+    uint8_t  conn_type;      /* 1 = PC Integrated */
+    uint8_t  report_state;   /* 2 = All Events */
+    uint8_t  power_state;    /* 2 = D0 Full Power */
+    uint8_t  sensor_state;   /* 2 = Ready */
+    uint32_t interval_ms;    /* 32-bit report interval ms */
+    uint16_t sensitivity;    /* 16-bit change sensitivity */
+} SNS_FEATURE;
+_Static_assert(sizeof(SNS_FEATURE) == 11, "SNS_FEATURE size");
 
 typedef struct __attribute__((packed)) _ALS_INPUT {
     uint8_t  report_id;      /* 1 */
-    uint8_t  sensor_state;   /* 1 = Ready */
-    uint8_t  sensor_event;   /* 2 = Data Updated */
+    uint8_t  sensor_state;   /* 2 = Ready */
+    uint8_t  sensor_event;   /* 4 = Data Updated */
     uint32_t illuminance_lux;
 } ALS_INPUT;
 
 typedef struct __attribute__((packed)) _ACCEL_INPUT {
     uint8_t  report_id;      /* 2 */
-    uint8_t  sensor_state;   /* 1 = Ready */
-    uint8_t  sensor_event;   /* 2 = Data Updated */
+    uint8_t  sensor_state;   /* 2 = Ready */
+    uint8_t  sensor_event;   /* 4 = Data Updated */
     int16_t  ax_mg;
     int16_t  ay_mg;
     int16_t  az_mg;
@@ -187,8 +286,8 @@ typedef struct _SENSOR_EXT {
     PKINTERRUPT    irq_obj;
     KDPC           irq_dpc;
     HID_READ_SLOT  read;
-    ALS_FEATURE    als_feat;
-    ALS_FEATURE    acc_feat;
+    SNS_FEATURE    als_feat;
+    SNS_FEATURE    acc_feat;
     uint32_t       als_lux;
     int16_t        accel_mg[3];
     ULONG          fpc_irq_count;
@@ -211,15 +310,15 @@ static SENSOR_EXT *get_ext(PDEVICE_OBJECT Dev) {
 
 static void fill_als_input(SENSOR_EXT *ext, ALS_INPUT *r) {
     r->report_id       = 1U;
-    r->sensor_state    = 1U; /* Ready */
-    r->sensor_event    = 2U; /* Data Updated */
+    r->sensor_state    = SNS_STATE_READY;
+    r->sensor_event    = 4U; /* Data Updated (1-based index 4) */
     r->illuminance_lux = ext->hall_lid_closed ? 0U : ext->als_lux;
 }
 
 static void fill_accel_input(SENSOR_EXT *ext, ACCEL_INPUT *r) {
     r->report_id    = 2U;
-    r->sensor_state = 1U;
-    r->sensor_event = 2U;
+    r->sensor_state = SNS_STATE_READY;
+    r->sensor_event = 4U;
     r->ax_mg        = ext->accel_mg[0];
     r->ay_mg        = ext->accel_mg[1];
     r->az_mg        = ext->accel_mg[2];
@@ -233,7 +332,6 @@ static VOID SnsIrqDpc(PKDPC Dpc, PVOID Ctx, PVOID A1, PVOID A2) {
     ext->hall_tablet_mode = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_TABLET);
     ext->fpc_irq_level    =  sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_FPC_IRQ);
 
-    /* Push updated ALS report if lid state changed illumination to 0 / restored ambient */
     PIRP irp = hid_take_read(&ext->read, FALSE);
     if (irp) {
         if (irp->UserBuffer) {
@@ -328,33 +426,47 @@ static NTSTATUS SensorInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
         if (out_len < sizeof(HID_DEVICE_ATTRIBUTES) || !buf) st = STATUS_BUFFER_TOO_SMALL;
         else {
             HID_DEVICE_ATTRIBUTES *a = (HID_DEVICE_ATTRIBUTES *)buf;
-            a->Size = sizeof(*a); a->VendorID = SNS_VENDOR_ID; a->ProductID = SNS_PRODUCT_ID; a->VersionNumber = 0x0109;
+            a->Size = sizeof(*a); a->VendorID = SNS_VENDOR_ID; a->ProductID = SNS_PRODUCT_ID; a->VersionNumber = 0x0110;
             info = sizeof(*a);
         }
         break;
+    case IOCTL_HID_GET_STRING: {
+        static const WCHAR s_mfg[] = L"Xiaomi / Qualcomm";
+        static const WCHAR s_prd[] = L"Sheng Ambient Light & IMU Sensor Hub";
+        static const WCHAR s_ser[] = L"SHENG-SNS-001";
+        ULONG id = (ULONG)((uintptr_t)sl->Parameters.DeviceIoControl.Type3InputBuffer & 0xFFFFU);
+        const WCHAR *src = (id == 0x0Eu) ? s_mfg : ((id == 0x0Fu) ? s_prd : s_ser);
+        ULONG bytes = 0;
+        while (src[bytes / 2U]) bytes += 2U;
+        bytes += 2U;
+        if (!buf || out_len < bytes) { st = STATUS_BUFFER_TOO_SMALL; break; }
+        for (ULONG i = 0; i < bytes; i++) ((uint8_t *)buf)[i] = ((const uint8_t *)src)[i];
+        info = bytes;
+        break;
+    }
     case IOCTL_HID_GET_FEATURE: {
         HID_XFER_PACKET *pkt = (HID_XFER_PACKET *)buf;
-        if (!pkt || !pkt->reportBuffer || pkt->reportBufferLen < sizeof(ALS_FEATURE)) {
+        if (!pkt || !pkt->reportBuffer || pkt->reportBufferLen < sizeof(SNS_FEATURE)) {
             st = STATUS_BUFFER_TOO_SMALL;
             break;
         }
-        ALS_FEATURE *src = (pkt->reportId == 2U) ? &ext->acc_feat : &ext->als_feat;
-        for (size_t i = 0; i < sizeof(ALS_FEATURE); i++) pkt->reportBuffer[i] = ((uint8_t *)src)[i];
-        info = sizeof(ALS_FEATURE);
+        SNS_FEATURE *src = (pkt->reportId == 2U) ? &ext->acc_feat : &ext->als_feat;
+        for (size_t i = 0; i < sizeof(SNS_FEATURE); i++) pkt->reportBuffer[i] = ((uint8_t *)src)[i];
+        info = sizeof(SNS_FEATURE);
         break;
     }
     case IOCTL_HID_SET_FEATURE: {
         HID_XFER_PACKET *pkt = (HID_XFER_PACKET *)buf;
-        if (!pkt || !pkt->reportBuffer || pkt->reportBufferLen < sizeof(ALS_FEATURE)) {
+        if (!pkt || !pkt->reportBuffer || pkt->reportBufferLen < sizeof(SNS_FEATURE)) {
             st = STATUS_BUFFER_TOO_SMALL;
             break;
         }
-        ALS_FEATURE *dst = (pkt->reportId == 2U) ? &ext->acc_feat : &ext->als_feat;
-        for (size_t i = 0; i < sizeof(ALS_FEATURE); i++) ((uint8_t *)dst)[i] = pkt->reportBuffer[i];
+        SNS_FEATURE *dst = (pkt->reportId == 2U) ? &ext->acc_feat : &ext->als_feat;
+        for (size_t i = 0; i < sizeof(SNS_FEATURE); i++) ((uint8_t *)dst)[i] = pkt->reportBuffer[i];
         dst->report_id = (pkt->reportId == 2U) ? 2U : 1U;
-        dst->conn_type = 0U;
-        dst->sensor_state = 1U;
-        info = sizeof(ALS_FEATURE);
+        dst->conn_type = SNS_CONN_INTEGRATED;
+        dst->sensor_state = SNS_STATE_READY;
+        info = sizeof(SNS_FEATURE);
         break;
     }
     case IOCTL_HID_GET_INPUT_REPORT: {
@@ -446,7 +558,7 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 ext->started = TRUE;
 
                 klog_reset(&g_SnsLog);
-                klog_str(&g_SnsLog, "=== WinQcomSensors v1.0.9.0 (HID ALS + 3D Accel + FPC1020 + Hall Lid/Tablet) ===\r\n");
+                klog_str(&g_SnsLog, "=== WinQcomSensors v1.0.10.0 (HUTRR39b HID ALS + 3D Accel + FPC1020 + Hall) ===\r\n");
                 klog_str(&g_SnsLog, "TLMM_IRQ_CONNECT="); klog_hex32(&g_SnsLog, (uint32_t)irq_st);
                 klog_str(&g_SnsLog, " hall_lid_closed="); klog_u32(&g_SnsLog, ext->hall_lid_closed ? 1U : 0U);
                 klog_str(&g_SnsLog, " hall_tablet="); klog_u32(&g_SnsLog, ext->hall_tablet_mode ? 1U : 0U);
@@ -455,7 +567,7 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 uint8_t pb_als[96], pb_acc[96];
                 size_t als_len = sns_encode_suid_req(pb_als, sizeof(pb_als), "ambient_light");
                 size_t acc_len = sns_encode_suid_req(pb_acc, sizeof(pb_acc), "accel");
-                klog_str(&g_SnsLog, "HID_SENSOR: ALS(0x41)+ACCEL(0x73) desc_bytes="); klog_u32(&g_SnsLog, (uint32_t)sizeof(g_SnsReportDesc));
+                klog_str(&g_SnsLog, "HUTRR39B: desc_bytes="); klog_u32(&g_SnsLog, (uint32_t)sizeof(g_SnsReportDesc));
                 klog_str(&g_SnsLog, " als_lux="); klog_u32(&g_SnsLog, ext->als_lux);
                 klog_str(&g_SnsLog, " qsh_pb_als="); klog_u32(&g_SnsLog, (uint32_t)als_len);
                 klog_str(&g_SnsLog, " qsh_pb_acc="); klog_u32(&g_SnsLog, (uint32_t)acc_len);
@@ -480,10 +592,10 @@ static NTSTATUS SensorAddDevice(PDRIVER_OBJECT Drv, PDEVICE_OBJECT Fdo) {
     SENSOR_EXT *ext = get_ext(Fdo);
     for (size_t i = 0; i < sizeof(*ext); i++) ((uint8_t *)ext)[i] = 0;
     ext->als_feat.report_id    = 1U;
-    ext->als_feat.conn_type    = 0U; /* Integrated */
-    ext->als_feat.report_state = 1U; /* All Events */
-    ext->als_feat.power_state  = 1U; /* D0 Full Power */
-    ext->als_feat.sensor_state = 1U; /* Ready */
+    ext->als_feat.conn_type    = SNS_CONN_INTEGRATED;
+    ext->als_feat.report_state = SNS_RPT_ALL_EVENTS;
+    ext->als_feat.power_state  = SNS_PWR_D0_FULL;
+    ext->als_feat.sensor_state = SNS_STATE_READY;
     ext->als_feat.interval_ms  = 200U;
     ext->als_feat.sensitivity  = 5U;
 
