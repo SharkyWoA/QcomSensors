@@ -95,6 +95,7 @@ typedef struct _SNS_ADSP_CTX {
     QcomRscLayout     rsc_layout;
     QcomRpmhResource  xo_res, lcx_res, lmx_res, ldob1_res;
     BOOLEAN           has_xo, has_rails, has_ldob1;
+    BOOLEAN           placed_proxy_votes;
     BOOLEAN           handed_over;
     BOOLEAN           glink_ready;
     uint32_t          lux_logs;
@@ -1072,7 +1073,10 @@ static void service_smp2p(SNS_ADSP_CTX *c, uint32_t *slave_val_out) {
     if (slave_val_out) *slave_val_out = val;
     if ((val & (1U << 2)) && !c->handed_over) {
         c->handed_over = TRUE;
-        rpmh_vote_adsp(c, FALSE); /* release proxy votes on handover */
+        if (c->placed_proxy_votes) {
+            c->placed_proxy_votes = FALSE;
+            rpmh_vote_adsp(c, FALSE); /* release only our own proxy votes on handover */
+        }
     }
 }
 
@@ -1162,6 +1166,7 @@ static VOID SnsAdspThread(PVOID Ctx) {
 
     if (!already_up) {
         rpmh_vote_adsp(c, TRUE);
+        c->placed_proxy_votes = TRUE;
         BOOLEAN qmp_ok = send_aoss_qmp_adsp_on(c);
         uint32_t dtb_st = 0, adsp_st = 0;
         int64_t dtb_x0 = 0, adsp_x0 = 0;
@@ -1236,8 +1241,13 @@ static VOID SnsAdspThread(PVOID Ctx) {
     QcomGlinkClient gcli = { glink_state_cb, glink_rx_cb };
     c->ipcrtr_ch = qcom_glink_channel(&c->glink, "IPCRTR", 1200U, 16U, c->rx_intents, &gcli, c, 0);
 
-    /* Allocate 4 KiB invoke page + 4 MiB remote heap (<4GB) & open FastRPC "fastrpcglink-apps-dsp" */
-    {
+    /*
+     * FastRPC ("fastrpcglink-apps-dsp") disabled until SM8550 ADSP compute-cb SMMU
+     * IOVA mapping + qcom_scm_assign_mem(VMID_LPASS) is implemented (matching mainline
+     * drivers/misc/fastrpc.c). Passing raw unmapped HLOS physical addresses to ADSP
+     * sensor_pd triggers an XPU/SMMU violation and full-SoC TZ hard reset at ~56s.
+     */
+    if (0) {
         PHYSICAL_ADDRESS lo, hi, bd;
         lo.QuadPart = 0; hi.QuadPart = 0xFFFFFFFFULL; bd.QuadPart = 0;
         void *fva = MmAllocateContiguousMemorySpecifyCache(QCOM_FASTRPC_PAGE_SIZE, lo, hi, bd, MmNonCached);
