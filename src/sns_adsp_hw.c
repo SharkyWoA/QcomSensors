@@ -14,6 +14,7 @@
 #include "qcom_adsp/QcomScm.h"
 #include "sns_als_engine.h"
 #include "qcom_fastrpc_proto.h"
+#include "qcom_fastrpc_listener.h"
 #include "qcom_tftp_qrtr.h"
 
 #define PA_SMEM              0x81D00000ULL
@@ -81,8 +82,14 @@ typedef struct _SNS_ADSP_CTX {
     uint64_t          fastrpc_heap_pa;
     uint8_t           fastrpc_rx[4 * 256];
     uint8_t           fastrpc_tx_pending;
-    uint8_t           fastrpc_stage; /* 0=idle, 1=attach_root, 2=create_sensorspd(raw), 3=create_sensorspd(sid), 4=attach_sns, 5=done */
+    uint8_t           fastrpc_stage; /* 0=idle, 1=attach_root, 2=wait_pd, 4=attach_sns, 5=open_lis, 6=init2, 7=open_def, 8=reg_def, 9=next2 */
+    uint32_t          fastrpc_out0_off;
+    uint32_t          fastrpc_outbuf_off;
+    uint32_t          fastrpc_h_lis;
+    uint32_t          fastrpc_h_def;
     QCOM_FASTRPC_MSG  fastrpc_msg;
+    QCOM_FASTRPC_LISTENER flis;
+    uint32_t          flis_logs;
     SNS_ALS_ENGINE    als_eng;
     QCOM_TFTP_SERVER  tftp;
     QcomRscLayout     rsc_layout;
@@ -613,43 +620,195 @@ static void tftp_build_wpath(WCHAR *dst, size_t cap, const WCHAR *root, const WC
     for (size_t i = 0; root[i] && n + 2 < cap; i++) dst[n++] = root[i];
     if (sub && sub[0]) {
         for (size_t i = 0; sub[i] && n + 2 < cap; i++) dst[n++] = sub[i];
-        if (n + 2 < cap) dst[n++] = L'\\';
+        if (rel && rel[0] && n + 2 < cap && dst[n - 1U] != L'\\') dst[n++] = L'\\';
     }
-    for (size_t i = 0; rel[i] && n + 2 < cap; i++) {
-        char ch = rel[i];
-        if (ch == '/') ch = '\\';
-        /* Block path traversal */
-        if (ch == '.' && rel[i + 1] == '.') { ch = '_'; }
-        dst[n++] = (WCHAR)(uint8_t)ch;
+    size_t base_n = n;
+    if (rel) {
+        size_t i = 0;
+        while (rel[i] && n + 2 < cap) {
+            while (rel[i] == '/' || rel[i] == '\\') i++;
+            if (!rel[i]) break;
+            size_t start = i;
+            while (rel[i] && rel[i] != '/' && rel[i] != '\\') i++;
+            size_t slen = i - start;
+            if (slen == 1U && rel[start] == '.') continue;
+            if (slen == 2U && rel[start] == '.' && rel[start + 1U] == '.') {
+                if (n > base_n) {
+                    if (dst[n - 1U] == L'\\') n--;
+                    while (n > base_n && dst[n - 1U] != L'\\') n--;
+                }
+                continue;
+            }
+            if (n > 0 && dst[n - 1U] != L'\\' && n + 2 < cap) dst[n++] = L'\\';
+            for (size_t k = 0; k < slen && n + 2 < cap; k++) {
+                dst[n++] = (WCHAR)(uint8_t)rel[start + k];
+            }
+        }
     }
+    while (n > 7U && dst[n - 1U] == L'\\') n--;
     dst[n] = 0;
 }
+
+static const char *const g_FsStrip[] = {
+    "", "readonly/vendor/firmware/", "readonly/firmware/", "readonly/",
+    "readwrite/", "mnt/vendor/persist/", "persist/", "vendor/etc/",
+    "vendor/dsp/adsp/", "vendor/lib/rfsa/adsp/", "dsp/adsp/", "lib/rfsa/adsp/",
+    "usr/share/qcom/sm8550/Xiaomi/sheng/", "sm8550/Xiaomi/sheng/"
+};
+static const WCHAR *const g_FsRoots[] = {
+    L"\\??\\C:\\Windows\\System32\\drivers\\sheng_persist\\",
+    L"\\??\\C:\\Windows\\System32\\drivers\\sheng_adsp\\"
+};
+static const WCHAR *const g_FsSubs[] = {
+    L"", L"sensors", L"sensors\\config", L"sensors\\registry", L"sensors\\registry\\registry", L"rfs", L"hlos_rfs"
+};
 
 static int adsp_tftp_read_cb(void *ctx, const char *req_path, uint8_t **out_buf, uint32_t *out_len) {
     (void)ctx;
     if (!req_path || !req_path[0]) return -1;
     while (*req_path == '/' || *req_path == '\\') req_path++;
-
-    static const char *const kStrip[] = {
-        "", "readonly/vendor/firmware/", "readonly/firmware/", "readonly/",
-        "readwrite/", "mnt/vendor/persist/", "persist/", "vendor/etc/"
-    };
-    static const WCHAR *const kSubs[] = { L"", L"rfs", L"hlos_rfs", L"sensors", L"sensors\\registry" };
-    static const WCHAR kRoot[] = L"\\??\\C:\\Windows\\System32\\drivers\\sheng_persist\\";
     WCHAR wpath[320];
 
-    for (size_t p = 0; p < sizeof(kStrip) / sizeof(kStrip[0]); p++) {
-        const char *rel = req_path;
-        if (kStrip[p][0]) {
-            if (!tftp_starts_with_ci(req_path, kStrip[p])) continue;
-            size_t plen = 0; while (kStrip[p][plen]) plen++;
-            rel = req_path + plen;
-            while (*rel == '/' || *rel == '\\') rel++;
+    for (size_t r = 0; r < sizeof(g_FsRoots) / sizeof(g_FsRoots[0]); r++) {
+        for (size_t p = 0; p < sizeof(g_FsStrip) / sizeof(g_FsStrip[0]); p++) {
+            const char *rel = req_path;
+            if (g_FsStrip[p][0]) {
+                if (!tftp_starts_with_ci(req_path, g_FsStrip[p])) continue;
+                size_t plen = 0; while (g_FsStrip[p][plen]) plen++;
+                rel = req_path + plen;
+                while (*rel == '/' || *rel == '\\') rel++;
+            }
+            if (!rel[0]) continue;
+            for (size_t s = 0; s < sizeof(g_FsSubs) / sizeof(g_FsSubs[0]); s++) {
+                tftp_build_wpath(wpath, 320, g_FsRoots[r], g_FsSubs[s], rel);
+                if (tftp_try_open_read(wpath, out_buf, out_len) == 0) return 0;
+            }
         }
-        if (!rel[0]) continue;
-        for (size_t s = 0; s < sizeof(kSubs) / sizeof(kSubs[0]); s++) {
-            tftp_build_wpath(wpath, 320, kRoot, kSubs[s], rel);
-            if (tftp_try_open_read(wpath, out_buf, out_len) == 0) return 0;
+    }
+    return -1;
+}
+
+static int fs_try_stat(const WCHAR *fullPath, int *out_is_dir, uint64_t *out_size) {
+    UNICODE_STRING u;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK isb;
+    HANDLE fh = NULL;
+    RtlInitUnicodeString(&u, fullPath);
+    InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    /* FILE_READ_ATTRIBUTES | SYNCHRONIZE (0x00100080) opens BOTH files AND directories! */
+    if (!NT_SUCCESS(ZwCreateFile(&fh, 0x00100080U, &oa, &isb, NULL, 0,
+                                 7U /* R|W|D */, 1U /* FILE_OPEN */,
+                                 0x20U /* FILE_SYNCHRONOUS_IO_NONALERT */, NULL, 0))) {
+        return -1;
+    }
+    FILE_STANDARD_INFORMATION fsi;
+    for (size_t i = 0; i < sizeof(fsi); i++) ((uint8_t *)&fsi)[i] = 0;
+    NTSTATUS st = ZwQueryInformationFile(fh, &isb, &fsi, sizeof(fsi), FileStandardInformation);
+    ZwClose(fh);
+    if (!NT_SUCCESS(st)) return -1;
+    if (out_is_dir) *out_is_dir = fsi.Directory ? 1 : 0;
+    if (out_size)   *out_size   = fsi.Directory ? 0ULL : (uint64_t)fsi.EndOfFile.QuadPart;
+    return 0;
+}
+
+static int adsp_fs_stat_cb(void *ctx, const char *req_path, int *out_is_dir, uint64_t *out_size) {
+    (void)ctx;
+    if (!req_path || !req_path[0]) return -1;
+    while (*req_path == '/' || *req_path == '\\') req_path++;
+    WCHAR wpath[320];
+
+    for (size_t r = 0; r < sizeof(g_FsRoots) / sizeof(g_FsRoots[0]); r++) {
+        for (size_t p = 0; p < sizeof(g_FsStrip) / sizeof(g_FsStrip[0]); p++) {
+            const char *rel = req_path;
+            if (g_FsStrip[p][0]) {
+                if (!tftp_starts_with_ci(req_path, g_FsStrip[p])) continue;
+                size_t plen = 0; while (g_FsStrip[p][plen]) plen++;
+                rel = req_path + plen;
+                while (*rel == '/' || *rel == '\\') rel++;
+            }
+            for (size_t s = 0; s < sizeof(g_FsSubs) / sizeof(g_FsSubs[0]); s++) {
+                if (!rel[0] && !g_FsSubs[s][0]) continue;
+                tftp_build_wpath(wpath, 320, g_FsRoots[r], g_FsSubs[s], rel);
+                if (fs_try_stat(wpath, out_is_dir, out_size) == 0) return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+static int fs_try_list_dir(const WCHAR *fullPath, uint8_t **out_names, uint32_t *out_len) {
+    UNICODE_STRING u;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK isb;
+    HANDLE fh = NULL;
+    RtlInitUnicodeString(&u, fullPath);
+    InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    /* FILE_LIST_DIRECTORY | SYNCHRONIZE (0x00100001), FILE_DIRECTORY_FILE | SYNCHRONOUS (0x21) */
+    if (!NT_SUCCESS(ZwCreateFile(&fh, 0x00100001U, &oa, &isb, NULL, 0,
+                                 7U, 1U, 0x21U, NULL, 0))) {
+        return -1;
+    }
+    const uint32_t qsz = 4096U;
+    const uint32_t cap = 32768U;
+    uint8_t *qbuf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, qsz, SNS_POOL_TAG);
+    uint8_t *nbuf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, cap, SNS_POOL_TAG);
+    if (!qbuf || !nbuf) {
+        if (qbuf) ExFreePoolWithTag(qbuf, SNS_POOL_TAG);
+        if (nbuf) ExFreePoolWithTag(nbuf, SNS_POOL_TAG);
+        ZwClose(fh);
+        return -1;
+    }
+    uint32_t npos = 0;
+    BOOLEAN restart = TRUE;
+    for (unsigned iter = 0; iter < 64U; iter++) {
+        NTSTATUS st = ZwQueryDirectoryFile(fh, NULL, NULL, NULL, &isb, qbuf, qsz,
+                                           FileDirectoryInformation, FALSE, NULL, restart);
+        restart = FALSE;
+        if (!NT_SUCCESS(st) || isb.Information == 0U) break;
+        uint32_t off = 0;
+        for (;;) {
+            PFILE_DIRECTORY_INFORMATION e = (PFILE_DIRECTORY_INFORMATION)(qbuf + off);
+            uint32_t chars = e->FileNameLength / 2U;
+            int is_dot = (chars == 1U && e->FileName[0] == L'.') ||
+                         (chars == 2U && e->FileName[0] == L'.' && e->FileName[1] == L'.');
+            if (!is_dot && chars > 0U && npos + chars + 1U <= cap) {
+                for (uint32_t k = 0; k < chars; k++) {
+                    WCHAR wc = e->FileName[k];
+                    nbuf[npos++] = (wc < 128U) ? (uint8_t)wc : (uint8_t)'_';
+                }
+                nbuf[npos++] = 0;
+            }
+            if (e->NextEntryOffset == 0U || off + e->NextEntryOffset >= qsz) break;
+            off += e->NextEntryOffset;
+        }
+    }
+    ExFreePoolWithTag(qbuf, SNS_POOL_TAG);
+    ZwClose(fh);
+    *out_names = nbuf;
+    *out_len   = npos;
+    return 0;
+}
+
+static int adsp_fs_list_dir_cb(void *ctx, const char *req_path, uint8_t **out_names, uint32_t *out_len) {
+    (void)ctx;
+    if (!req_path || !req_path[0]) return -1;
+    while (*req_path == '/' || *req_path == '\\') req_path++;
+    WCHAR wpath[320];
+
+    for (size_t r = 0; r < sizeof(g_FsRoots) / sizeof(g_FsRoots[0]); r++) {
+        for (size_t p = 0; p < sizeof(g_FsStrip) / sizeof(g_FsStrip[0]); p++) {
+            const char *rel = req_path;
+            if (g_FsStrip[p][0]) {
+                if (!tftp_starts_with_ci(req_path, g_FsStrip[p])) continue;
+                size_t plen = 0; while (g_FsStrip[p][plen]) plen++;
+                rel = req_path + plen;
+                while (*rel == '/' || *rel == '\\') rel++;
+            }
+            for (size_t s = 0; s < sizeof(g_FsSubs) / sizeof(g_FsSubs[0]); s++) {
+                if (!rel[0] && !g_FsSubs[s][0]) continue;
+                tftp_build_wpath(wpath, 320, g_FsRoots[r], g_FsSubs[s], rel);
+                if (fs_try_list_dir(wpath, out_names, out_len) == 0) return 0;
+            }
         }
     }
     return -1;
@@ -733,20 +892,46 @@ static void glink_rx_cb(void *ctx, QcomGlinkChannel *ch, const uint8_t *data, ui
 
 #define FASTRPC_HEAP_BYTES   (4U * 1024U * 1024U)
 
+static void adsp_flis_log_cb(void *ctx, const char *op, const char *s, uint32_t a, uint32_t b) {
+    SNS_ADSP_CTX *c = (SNS_ADSP_CTX *)ctx;
+    if (c->flis_logs < 28U) {
+        c->flis_logs++;
+        WINSHENG_KLOG *lg = SnsGetLog();
+        klog_str(lg, "ADSP_FLIS: "); klog_str(lg, op);
+        klog_str(lg, " '"); klog_str(lg, s ? s : "");
+        klog_str(lg, "' a="); klog_hex32(lg, a);
+        klog_str(lg, " b="); klog_hex32(lg, b);
+        klog_nl(lg);
+        SnsFlushLog();
+    }
+}
+
 static void fastrpc_queue_stage(SNS_ADSP_CTX *c, uint8_t stage) {
     if (!c->fastrpc_dma_va || !c->fastrpc_dma_pa) return;
     int rc = -1;
     if (stage == 1U) {
         rc = qcom_fastrpc_build_attach_pd(c->fastrpc_dma_va, c->fastrpc_dma_pa, 1U, 100, QCOM_FASTRPC_PD_ROOT, &c->fastrpc_msg);
-    } else if (stage == 2U) {
-        rc = qcom_fastrpc_build_create_static(c->fastrpc_dma_va, c->fastrpc_dma_pa, 2U, 101, "sensorspd",
-                                              c->fastrpc_heap_pa, c->fastrpc_heap_va ? FASTRPC_HEAP_BYTES : 0ULL, &c->fastrpc_msg);
-    } else if (stage == 3U) {
-        uint64_t sid_heap = c->fastrpc_heap_pa ? ((3ULL << 32) | (c->fastrpc_heap_pa & 0xFFFFFFFFULL)) : 0ULL;
-        rc = qcom_fastrpc_build_create_static(c->fastrpc_dma_va, c->fastrpc_dma_pa, 3U, 102, "sensorspd",
-                                              sid_heap, c->fastrpc_heap_va ? FASTRPC_HEAP_BYTES : 0ULL, &c->fastrpc_msg);
     } else if (stage == 4U) {
         rc = qcom_fastrpc_build_attach_sns(c->fastrpc_dma_va, c->fastrpc_dma_pa, 4U, 103, &c->fastrpc_msg);
+    } else if (stage == 6U) {
+        c->fastrpc_h_lis = 3U;
+        rc = qcom_fastrpc_build_invoke0(c->fastrpc_dma_va, c->fastrpc_dma_pa, 6U, 103, QCOM_FASTRPC_PD_SENSORS,
+                                        3U, 3U /* adsp_listener_init2 */, &c->fastrpc_msg);
+    } else if (stage == 7U) {
+        rc = qcom_fastrpc_build_remotectl_open(c->fastrpc_dma_va, c->fastrpc_dma_pa, 7U, 103, QCOM_FASTRPC_PD_SENSORS,
+                                               "adsp_default_listener", &c->fastrpc_out0_off, &c->fastrpc_msg);
+    } else if (stage == 8U) {
+        rc = qcom_fastrpc_build_invoke0(c->fastrpc_dma_va, c->fastrpc_dma_pa, 8U, 103, QCOM_FASTRPC_PD_SENSORS,
+                                        c->fastrpc_h_def, 0U /* adsp_default_listener_register */, &c->fastrpc_msg);
+    } else if (stage == 9U && c->fastrpc_heap_va && c->fastrpc_heap_pa) {
+        rc = qcom_flis_build_next2(&c->flis, c->fastrpc_heap_va, c->fastrpc_heap_pa,
+                                   103, QCOM_FASTRPC_PD_SENSORS, 0U, 0, 0U, &c->fastrpc_msg);
+        if (rc == 0) {
+            clean_to_poc(c->fastrpc_heap_va + FLIS_META_OFF, QCOM_FASTRPC_PAGE_SIZE);
+            c->fastrpc_stage = stage;
+            c->fastrpc_tx_pending = 1U;
+        }
+        return;
     }
     if (rc == 0) {
         clean_to_poc(c->fastrpc_dma_va, QCOM_FASTRPC_PAGE_SIZE);
@@ -761,8 +946,11 @@ static void fastrpc_state_cb(void *ctx, QcomGlinkChannel *ch, int up) {
     WINSHENG_KLOG *lg = SnsGetLog();
     klog_str(lg, "ADSP_FASTRPC: ch up="); klog_u32(lg, up ? 1U : 0U); klog_nl(lg);
     SnsFlushLog();
-    if (up && c->fastrpc_stage == 0U) {
-        /* Stage 1: ROOT_PD attach sanity check, then Stage 2/3 CREATE_STATIC("sensorspd") with 4 MiB heap */
+    if (!up) {
+        qcom_flis_shutdown(&c->flis);
+        c->fastrpc_stage = 0U;
+        c->fastrpc_tx_pending = 0U;
+    } else if (c->fastrpc_stage == 0U) {
         fastrpc_queue_stage(c, 1U);
     }
 }
@@ -772,22 +960,76 @@ static void fastrpc_rx_cb(void *ctx, QcomGlinkChannel *ch, const uint8_t *data, 
     SNS_ADSP_CTX *c = (SNS_ADSP_CTX *)ctx;
     uint64_t rctx = 0;
     int32_t rv = -1;
-    if (qcom_fastrpc_parse_rsp(data, len, &rctx, &rv) == 0) {
-        WINSHENG_KLOG *lg = SnsGetLog();
-        klog_str(lg, "ADSP_FASTRPC_RSP: stage="); klog_u32(lg, c->fastrpc_stage);
-        klog_str(lg, " ctx="); klog_hex32(lg, (uint32_t)rctx);
-        klog_str(lg, " rv="); klog_hex32(lg, (uint32_t)rv);
-        klog_nl(lg);
-        SnsFlushLog();
-        if (c->fastrpc_stage == 1U) {
-            fastrpc_queue_stage(c, 2U);
-        } else if (c->fastrpc_stage == 2U && rv != 0) {
-            fastrpc_queue_stage(c, 3U);
-        } else if ((c->fastrpc_stage == 2U || c->fastrpc_stage == 3U) && rv == 0) {
-            fastrpc_queue_stage(c, 4U);
-        } else {
-            c->fastrpc_stage = 5U;
+    if (qcom_fastrpc_parse_rsp(data, len, &rctx, &rv) != 0) return;
+
+    uint8_t st = c->fastrpc_stage;
+    if (st == 9U && c->fastrpc_heap_va && c->fastrpc_heap_pa) {
+        if (rv != 0) {
+            WINSHENG_KLOG *lg = SnsGetLog();
+            klog_str(lg, "ADSP_FASTRPC_RSP: next2 err rv="); klog_hex32(lg, (uint32_t)rv); klog_nl(lg);
+            SnsFlushLog();
+            c->fastrpc_stage = 10U;
+            return;
         }
+        clean_to_poc(c->fastrpc_heap_va + FLIS_META_OFF, QCOM_FASTRPC_PAGE_SIZE);
+        const uint32_t *out0 = (const uint32_t *)(c->fastrpc_heap_va + FLIS_META_OFF + c->flis.out0_off);
+        uint32_t lctx = out0[0], lhandle = out0[1], lsc = out0[2], lreq = out0[3];
+        if (lreq > 0U && lreq <= FLIS_IN_CAP) {
+            clean_to_poc(c->fastrpc_heap_va + FLIS_IN_OFF, lreq);
+        }
+        uint32_t prev_len = 0U;
+        int32_t prev_res = qcom_flis_dispatch(&c->flis, c->fastrpc_heap_va, lhandle, lsc, lreq, &prev_len);
+        if (c->flis.calls <= 6U || prev_res != 0) {
+            WINSHENG_KLOG *lg = SnsGetLog();
+            klog_str(lg, "ADSP_NEXT2: ctx="); klog_hex32(lg, lctx);
+            klog_str(lg, " h="); klog_hex32(lg, lhandle);
+            klog_str(lg, " sc="); klog_hex32(lg, lsc);
+            klog_str(lg, " req="); klog_u32(lg, lreq);
+            klog_str(lg, " res="); klog_hex32(lg, (uint32_t)prev_res);
+            klog_str(lg, " olen="); klog_u32(lg, prev_len);
+            klog_nl(lg);
+            SnsFlushLog();
+        }
+        if (prev_len > 0U) {
+            clean_to_poc(c->fastrpc_heap_va + FLIS_PREV_OFF, prev_len);
+        }
+        if (qcom_flis_build_next2(&c->flis, c->fastrpc_heap_va, c->fastrpc_heap_pa,
+                                  103, QCOM_FASTRPC_PD_SENSORS, lctx, prev_res, prev_len, &c->fastrpc_msg) == 0) {
+            clean_to_poc(c->fastrpc_heap_va + FLIS_META_OFF, QCOM_FASTRPC_PAGE_SIZE);
+            c->fastrpc_tx_pending = 1U;
+        }
+        return;
+    }
+
+    uint32_t w0 = 0, w1 = 0;
+    if (c->fastrpc_dma_va && c->fastrpc_out0_off + 8U <= QCOM_FASTRPC_PAGE_SIZE) {
+        clean_to_poc(c->fastrpc_dma_va, QCOM_FASTRPC_PAGE_SIZE);
+        const uint32_t *out0 = (const uint32_t *)(c->fastrpc_dma_va + c->fastrpc_out0_off);
+        w0 = out0[0]; w1 = out0[1];
+    }
+    WINSHENG_KLOG *lg = SnsGetLog();
+    klog_str(lg, "ADSP_FASTRPC_RSP: stage="); klog_u32(lg, st);
+    klog_str(lg, " ctx="); klog_hex32(lg, (uint32_t)rctx);
+    klog_str(lg, " rv="); klog_hex32(lg, (uint32_t)rv);
+    if (st == 7U) { klog_str(lg, " o0="); klog_hex32(lg, w0); klog_str(lg, " o1="); klog_hex32(lg, w1); }
+    klog_nl(lg);
+    SnsFlushLog();
+
+    if (st == 1U) {
+        c->fastrpc_stage = 2U; /* wait for sensor_pd servloc_ans >= 7 */
+    } else if (st == 4U && rv == 0) {
+        fastrpc_queue_stage(c, 6U); /* adsp_listener_init2 (handle=3) */
+    } else if (st == 6U && rv == 0) {
+        fastrpc_queue_stage(c, 7U); /* remotectl_open("adsp_default_listener") */
+    } else if (st == 7U && rv == 0 && w1 == 0U) {
+        c->fastrpc_h_def = w0;
+        fastrpc_queue_stage(c, 8U); /* adsp_default_listener_register */
+    } else if (st == 8U && rv == 0) {
+        qcom_flis_init(&c->flis, adsp_tftp_read_cb, adsp_tftp_free_cb,
+                       adsp_fs_stat_cb, adsp_fs_list_dir_cb, adsp_flis_log_cb, c);
+        fastrpc_queue_stage(c, 9U); /* enter reverse-RPC next2 loop! */
+    } else {
+        c->fastrpc_stage = 10U;
     }
 }
 
@@ -805,12 +1047,14 @@ static void pump_tx(SNS_ADSP_CTX *c) {
         int rc = qcom_glink_send(&c->glink, c->fastrpc_ch, &c->fastrpc_msg, (uint32_t)sizeof(c->fastrpc_msg));
         if (rc == QcomGlinkOk) {
             c->fastrpc_tx_pending = 0U;
-            WINSHENG_KLOG *lg = SnsGetLog();
-            klog_str(lg, "ADSP_FASTRPC_TX: stage="); klog_u32(lg, c->fastrpc_stage);
-            klog_str(lg, " pa="); klog_hex32(lg, (uint32_t)c->fastrpc_dma_pa);
-            klog_str(lg, " sc="); klog_hex32(lg, c->fastrpc_msg.sc);
-            klog_nl(lg);
-            SnsFlushLog();
+            if (c->fastrpc_stage != 9U || c->flis.calls < 2U) {
+                WINSHENG_KLOG *lg = SnsGetLog();
+                klog_str(lg, "ADSP_FASTRPC_TX: stage="); klog_u32(lg, c->fastrpc_stage);
+                klog_str(lg, " pa="); klog_hex32(lg, (uint32_t)c->fastrpc_msg.addr);
+                klog_str(lg, " sc="); klog_hex32(lg, c->fastrpc_msg.sc);
+                klog_nl(lg);
+                SnsFlushLog();
+            }
         }
     }
 }
@@ -835,9 +1079,9 @@ static void service_smp2p(SNS_ADSP_CTX *c, uint32_t *slave_val_out) {
 static VOID SnsAdspThread(PVOID Ctx) {
     SNS_ADSP_CTX *c = (SNS_ADSP_CTX *)Ctx;
     WINSHENG_KLOG *lg = SnsGetLog();
-    /* Wait 6.5s so WinQcomAudio finishes its brief boot SMEM GLink probe & closes lcid=1 first
+    /* Wait 2.5s so WinQcomAudio finishes its brief boot SMEM GLink probe & closes lcid=1 first
      * (prevents SMEM GLink FIFO / IPCRTR lcid=1 collision and ensures exclusive QRTR/TFTP ownership). */
-    sleep_ms(6500);
+    sleep_ms(2500);
     if (__atomic_load_n(&c->stop_req, __ATOMIC_ACQUIRE)) {
         PsTerminateSystemThread(STATUS_SUCCESS);
         return;
@@ -978,13 +1222,16 @@ static VOID SnsAdspThread(PVOID Ctx) {
     sns_als_engine_init(&c->als_eng, adsp_qrtr_send_cb, c, adsp_als_lux_cb, adsp_als_log_cb, c);
     c->als_eng.on_str = adsp_als_str_cb;
 
-    /* Register kernel-mode Qualcomm TFTP-over-QRTR server (svc 4096) with DISTINCT ports per instance!
-     * In Qualcomm IPC Router, (node, port) is the primary key — reusing one port overwrites earlier instances. */
+    /* Register kernel-mode Qualcomm TFTP-over-QRTR server (svc 4096) with EXACT libqrtr encoding:
+     * instance_field = (instance << 8) | version, where tqftpserv uses version=1!
+     * 0x0001 (MPSS/default), 0x0101 (ADSP), 0x0201 (SLPI/SENSORS), 0x0301 (CDSP), plus raw 0..3. */
     qcom_tftp_init(&c->tftp, &c->als_eng.qrtr, adsp_tftp_read_cb, adsp_tftp_free_cb, adsp_tftp_log_cb, c);
-    (void)qcom_qrtr_add_service(&c->als_eng.qrtr, QCOM_TFTP_SVC_ID, 0U, QCOM_TFTP_LISTEN_PORT0, adsp_tftp_qrtr_rx, c);
-    (void)qcom_qrtr_add_service(&c->als_eng.qrtr, QCOM_TFTP_SVC_ID, 1U, QCOM_TFTP_LISTEN_PORT1, adsp_tftp_qrtr_rx, c);
-    (void)qcom_qrtr_add_service(&c->als_eng.qrtr, QCOM_TFTP_SVC_ID, 2U, QCOM_TFTP_LISTEN_PORT2, adsp_tftp_qrtr_rx, c);
-    (void)qcom_qrtr_add_service(&c->als_eng.qrtr, QCOM_TFTP_SVC_ID, 3U, QCOM_TFTP_LISTEN_PORT3, adsp_tftp_qrtr_rx, c);
+    (void)qcom_qrtr_add_service(&c->als_eng.qrtr, QCOM_TFTP_SVC_ID, 0x0001U, QCOM_TFTP_LISTEN_PORT0, adsp_tftp_qrtr_rx, c);
+    (void)qcom_qrtr_add_service(&c->als_eng.qrtr, QCOM_TFTP_SVC_ID, 0x0101U, QCOM_TFTP_LISTEN_PORT1, adsp_tftp_qrtr_rx, c);
+    (void)qcom_qrtr_add_service(&c->als_eng.qrtr, QCOM_TFTP_SVC_ID, 0x0201U, QCOM_TFTP_LISTEN_PORT2, adsp_tftp_qrtr_rx, c);
+    (void)qcom_qrtr_add_service(&c->als_eng.qrtr, QCOM_TFTP_SVC_ID, 0x0301U, QCOM_TFTP_LISTEN_PORT3, adsp_tftp_qrtr_rx, c);
+    (void)qcom_qrtr_add_service(&c->als_eng.qrtr, QCOM_TFTP_SVC_ID, 0x0000U, QCOM_TFTP_LISTEN_PORT0 + 1U, adsp_tftp_qrtr_rx, c);
+    (void)qcom_qrtr_add_service(&c->als_eng.qrtr, QCOM_TFTP_SVC_ID, 0x0002U, QCOM_TFTP_LISTEN_PORT2 + 1U, adsp_tftp_qrtr_rx, c);
 
     QcomGlinkClient gcli = { glink_state_cb, glink_rx_cb };
     c->ipcrtr_ch = qcom_glink_channel(&c->glink, "IPCRTR", 1200U, 16U, c->rx_intents, &gcli, c, 0);
@@ -1028,6 +1275,10 @@ static VOID SnsAdspThread(PVOID Ctx) {
             if (rx && rx_sz) qcom_glink_set_rx(&c->glink, rx, rx_sz);
         }
         qcom_glink_poll(&c->glink);
+        if (c->fastrpc_stage == 2U && c->als_eng.servloc_ans >= 7U && !c->fastrpc_tx_pending) {
+            /* sensor_pd has now booted (SERVLOC_ANS >= 7): attach SENSORS_PD (pd=2) */
+            fastrpc_queue_stage(c, 4U);
+        }
         pump_tx(c);
         size_t ulen = 0;
         while (ulen < sizeof(c->glink.unknown_names) && c->glink.unknown_names[ulen]) ulen++;

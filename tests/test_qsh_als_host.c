@@ -96,24 +96,24 @@ static void test_end_to_end_adsp_als_engine(void) {
 
     /* 5. ADSP returns SUID_EVENT for "ambient_light" -> engine auto-sends ON_CHANGE_CONFIG (514) */
     uint8_t suid_pay[64], cli_ev[160], qmi[256];
-    s23pb_writer w; s23pb_writer_init(&w, suid_pay, sizeof(suid_pay));
-    s23pb_put_bytes(&w, 1U, (const uint8_t *)"ambient_light", 13U);
-    size_t ms = 0; s23pb_submsg_begin(&w, 2U, &ms);
-    s23pb_put_fixed64(&w, 1U, 0xAABBCCDDEEFF0011ULL);
-    s23pb_put_fixed64(&w, 2U, 0x2233445566778899ULL);
-    s23pb_submsg_end(&w, ms);
+    qshpb_writer w; qshpb_writer_init(&w, suid_pay, sizeof(suid_pay));
+    qshpb_put_bytes(&w, 1U, (const uint8_t *)"ambient_light", 13U);
+    size_t ms = 0; qshpb_submsg_begin(&w, 2U, &ms);
+    qshpb_put_fixed64(&w, 1U, 0xAABBCCDDEEFF0011ULL);
+    qshpb_put_fixed64(&w, 2U, 0x2233445566778899ULL);
+    qshpb_submsg_end(&w, ms);
 
-    s23pb_writer cw; s23pb_writer_init(&cw, cli_ev, sizeof(cli_ev));
+    qshpb_writer cw; qshpb_writer_init(&cw, cli_ev, sizeof(cli_ev));
     size_t m1 = 0, m2 = 0;
-    s23pb_submsg_begin(&cw, 1U, &m1);
-    s23pb_put_fixed64(&cw, 1U, QSH_SUID_LOOKUP_LOW);
-    s23pb_put_fixed64(&cw, 2U, QSH_SUID_LOOKUP_HIGH);
-    s23pb_submsg_end(&cw, m1);
-    s23pb_submsg_begin(&cw, 2U, &m2);
-    s23pb_put_fixed32(&cw, 1U, QSH_MSGID_SUID_EVENT);
-    s23pb_put_fixed64(&cw, 2U, 1000ULL);
-    s23pb_put_bytes(&cw, 3U, suid_pay, w.pos);
-    s23pb_submsg_end(&cw, m2);
+    qshpb_submsg_begin(&cw, 1U, &m1);
+    qshpb_put_fixed64(&cw, 1U, QSH_SUID_LOOKUP_LOW);
+    qshpb_put_fixed64(&cw, 2U, QSH_SUID_LOOKUP_HIGH);
+    qshpb_submsg_end(&cw, m1);
+    qshpb_submsg_begin(&cw, 2U, &m2);
+    qshpb_put_fixed32(&cw, 1U, QSH_MSGID_SUID_EVENT);
+    qshpb_put_fixed64(&cw, 2U, 1000ULL);
+    qshpb_put_bytes(&cw, 3U, suid_pay, w.pos);
+    qshpb_submsg_end(&cw, m2);
 
     uint16_t t2 = (uint16_t)(2U + cw.pos);
     uint16_t ml = (uint16_t)(3U + t2);
@@ -129,20 +129,20 @@ static void test_end_to_end_adsp_als_engine(void) {
     /* 6. ADSP pushes two live hardware ALS events (487.6f -> 488 lux, 12.2f -> 12 lux) */
     const float samples[2] = { 487.6f, 12.2f };
     for (int s = 0; s < 2; s++) {
-        uint8_t pf[4]; qsh_wr32(pf, s23pb_f32_to_bits(samples[s]));
-        uint8_t sp[32]; s23pb_writer sw; s23pb_writer_init(&sw, sp, sizeof(sp));
-        s23pb_put_bytes(&sw, 1U, pf, 4U); s23pb_put_uint64(&sw, 2U, 3U);
+        uint8_t pf[4]; qsh_wr32(pf, qshpb_f32_to_bits(samples[s]));
+        uint8_t sp[32]; qshpb_writer sw; qshpb_writer_init(&sw, sp, sizeof(sp));
+        qshpb_put_bytes(&sw, 1U, pf, 4U); qshpb_put_uint64(&sw, 2U, 3U);
 
-        s23pb_writer_init(&cw, cli_ev, sizeof(cli_ev));
-        s23pb_submsg_begin(&cw, 1U, &m1);
-        s23pb_put_fixed64(&cw, 1U, eng.als_suid.low);
-        s23pb_put_fixed64(&cw, 2U, eng.als_suid.high);
-        s23pb_submsg_end(&cw, m1);
-        s23pb_submsg_begin(&cw, 2U, &m2);
-        s23pb_put_fixed32(&cw, 1U, QSH_MSGID_STD_SENSOR_EVENT);
-        s23pb_put_fixed64(&cw, 2U, 2000ULL + (uint64_t)s);
-        s23pb_put_bytes(&cw, 3U, sp, sw.pos);
-        s23pb_submsg_end(&cw, m2);
+        qshpb_writer_init(&cw, cli_ev, sizeof(cli_ev));
+        qshpb_submsg_begin(&cw, 1U, &m1);
+        qshpb_put_fixed64(&cw, 1U, eng.als_suid.low);
+        qshpb_put_fixed64(&cw, 2U, eng.als_suid.high);
+        qshpb_submsg_end(&cw, m1);
+        qshpb_submsg_begin(&cw, 2U, &m2);
+        qshpb_put_fixed32(&cw, 1U, QSH_MSGID_STD_SENSOR_EVENT);
+        qshpb_put_fixed64(&cw, 2U, 2000ULL + (uint64_t)s);
+        qshpb_put_bytes(&cw, 3U, sp, sw.pos);
+        qshpb_submsg_end(&cw, m2);
 
         t2 = (uint16_t)(2U + cw.pos); ml = (uint16_t)(3U + t2);
         qmi[0] = QMI_TYPE_IND; qsh_wr16(qmi + 1, (uint16_t)(10 + s));

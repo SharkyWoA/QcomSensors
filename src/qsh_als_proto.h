@@ -125,45 +125,45 @@ static inline size_t qsh_qrtr_encode_hello(uint8_t *out, size_t cap) {
 static inline size_t qsh_pb_encode_client_req(uint8_t *out, size_t cap,
                                               QSH_SUID suid, uint32_t msg_id,
                                               const uint8_t *inner_payload, size_t inner_len) {
-    s23pb_writer w;
-    s23pb_writer_init(&w, out, cap);
+    qshpb_writer w;
+    qshpb_writer_init(&w, out, cap);
     size_t m1 = 0, m3 = 0, m4 = 0;
 
     /* field 1: sns_std_suid suid */
-    s23pb_submsg_begin(&w, 1U, &m1);
-    s23pb_put_fixed64(&w, 1U, suid.low);
-    s23pb_put_fixed64(&w, 2U, suid.high);
-    s23pb_submsg_end(&w, m1);
+    qshpb_submsg_begin(&w, 1U, &m1);
+    qshpb_put_fixed64(&w, 1U, suid.low);
+    qshpb_put_fixed64(&w, 2U, suid.high);
+    qshpb_submsg_end(&w, m1);
 
     /* field 2: fixed32 msg_id (NOTE: wire type I32 per sns_client.proto!) */
-    s23pb_put_fixed32(&w, 2U, msg_id);
+    qshpb_put_fixed32(&w, 2U, msg_id);
 
     /* field 3: suspend_config (client_proc_type=0 APSS, delivery_type=0 WAKEUP) */
-    s23pb_submsg_begin(&w, 3U, &m3);
-    s23pb_put_uint64(&w, 1U, 0U);
-    s23pb_put_uint64(&w, 2U, 0U);
-    s23pb_submsg_end(&w, m3);
+    qshpb_submsg_begin(&w, 3U, &m3);
+    qshpb_put_uint64(&w, 1U, 0U);
+    qshpb_put_uint64(&w, 2U, 0U);
+    qshpb_submsg_end(&w, m3);
 
     /* field 4: sns_std_request request { bytes payload = 2; } */
-    s23pb_submsg_begin(&w, 4U, &m4);
+    qshpb_submsg_begin(&w, 4U, &m4);
     if (inner_payload && inner_len > 0U) {
-        s23pb_put_bytes(&w, 2U, inner_payload, inner_len);
+        qshpb_put_bytes(&w, 2U, inner_payload, inner_len);
     }
-    s23pb_submsg_end(&w, m4);
+    qshpb_submsg_end(&w, m4);
 
-    return (w.err == S23PB_OK) ? w.pos : 0U;
+    return (w.err == QSHPB_OK) ? w.pos : 0U;
 }
 
 static inline size_t qsh_pb_encode_suid_lookup(uint8_t *out, size_t cap, const char *data_type) {
     uint8_t inner[64];
-    s23pb_writer iw;
-    s23pb_writer_init(&iw, inner, sizeof(inner));
+    qshpb_writer iw;
+    qshpb_writer_init(&iw, inner, sizeof(inner));
     size_t slen = 0;
     while (data_type && data_type[slen]) slen++;
-    s23pb_put_bytes(&iw, 1U, (const uint8_t *)data_type, slen);
-    s23pb_put_bool(&iw, 2U, 0); /* register_updates = false */
-    s23pb_put_bool(&iw, 3U, 1); /* default_only = true */
-    if (iw.err != S23PB_OK) return 0U;
+    qshpb_put_bytes(&iw, 1U, (const uint8_t *)data_type, slen);
+    qshpb_put_bool(&iw, 2U, 0); /* register_updates = false */
+    qshpb_put_bool(&iw, 3U, 1); /* default_only = true */
+    if (iw.err != QSHPB_OK) return 0U;
     QSH_SUID s = { QSH_SUID_LOOKUP_LOW, QSH_SUID_LOOKUP_HIGH };
     return qsh_pb_encode_client_req(out, cap, s, QSH_MSGID_SUID_REQ, inner, iw.pos);
 }
@@ -238,106 +238,106 @@ typedef struct _QSH_EVENT_PARSED {
     uint32_t accuracy;
 } QSH_EVENT_PARSED;
 
-static inline int qsh_pb_parse_suid_msg(s23pb_reader *r, QSH_SUID *out) {
+static inline int qsh_pb_parse_suid_msg(qshpb_reader *r, QSH_SUID *out) {
     uint32_t f = 0, w = 0;
     int rc;
     out->low = 0; out->high = 0;
-    while ((rc = s23pb_next_field(r, &f, &w)) == S23PB_OK) {
-        if (f == 1U && w == S23PB_WT_I64) {
-            if (s23pb_get_fixed64(r, w, &out->low) != S23PB_OK) return -1;
-        } else if (f == 2U && w == S23PB_WT_I64) {
-            if (s23pb_get_fixed64(r, w, &out->high) != S23PB_OK) return -1;
+    while ((rc = qshpb_next_field(r, &f, &w)) == QSHPB_OK) {
+        if (f == 1U && w == QSHPB_WT_I64) {
+            if (qshpb_get_fixed64(r, w, &out->low) != QSHPB_OK) return -1;
+        } else if (f == 2U && w == QSHPB_WT_I64) {
+            if (qshpb_get_fixed64(r, w, &out->high) != QSHPB_OK) return -1;
         } else {
-            if (s23pb_skip(r, w) != S23PB_OK) return -1;
+            if (qshpb_skip(r, w) != QSHPB_OK) return -1;
         }
     }
-    return (rc == S23PB_END) ? 0 : -1;
+    return (rc == QSHPB_END) ? 0 : -1;
 }
 
 /* Parse sns_client_event_msg protobuf into QSH_EVENT_PARSED */
 static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, QSH_EVENT_PARSED *out) {
     if (!pb || !out) return -1;
     for (size_t i = 0; i < sizeof(*out); i++) ((uint8_t *)out)[i] = 0;
-    s23pb_reader r;
-    s23pb_reader_init(&r, pb, pb_len);
+    qshpb_reader r;
+    qshpb_reader_init(&r, pb, pb_len);
     uint32_t f = 0, w = 0;
     int rc;
-    while ((rc = s23pb_next_field(&r, &f, &w)) == S23PB_OK) {
-        if (f == 1U && w == S23PB_WT_LEN) {
-            s23pb_reader sub;
-            if (s23pb_get_submsg(&r, w, &sub) != S23PB_OK) return -1;
+    while ((rc = qshpb_next_field(&r, &f, &w)) == QSHPB_OK) {
+        if (f == 1U && w == QSHPB_WT_LEN) {
+            qshpb_reader sub;
+            if (qshpb_get_submsg(&r, w, &sub) != QSHPB_OK) return -1;
             if (qsh_pb_parse_suid_msg(&sub, &out->src_suid) != 0) return -1;
-        } else if (f == 2U && w == S23PB_WT_LEN) {
+        } else if (f == 2U && w == QSHPB_WT_LEN) {
             /* sns_client_event */
-            s23pb_reader ev;
-            if (s23pb_get_submsg(&r, w, &ev) != S23PB_OK) return -1;
+            qshpb_reader ev;
+            if (qshpb_get_submsg(&r, w, &ev) != QSHPB_OK) return -1;
             uint32_t ef = 0, ew = 0, msg_id = 0;
             const uint8_t *pay = NULL;
             size_t plen = 0;
-            while ((rc = s23pb_next_field(&ev, &ef, &ew)) == S23PB_OK) {
-                if (ef == 1U && ew == S23PB_WT_I32) {
-                    if (s23pb_get_fixed32(&ev, ew, &msg_id) != S23PB_OK) return -1;
-                } else if (ef == 3U && ew == S23PB_WT_LEN) {
-                    if (s23pb_get_bytes(&ev, ew, &pay, &plen) != S23PB_OK) return -1;
+            while ((rc = qshpb_next_field(&ev, &ef, &ew)) == QSHPB_OK) {
+                if (ef == 1U && ew == QSHPB_WT_I32) {
+                    if (qshpb_get_fixed32(&ev, ew, &msg_id) != QSHPB_OK) return -1;
+                } else if (ef == 3U && ew == QSHPB_WT_LEN) {
+                    if (qshpb_get_bytes(&ev, ew, &pay, &plen) != QSHPB_OK) return -1;
                 } else {
-                    if (s23pb_skip(&ev, ew) != S23PB_OK) return -1;
+                    if (qshpb_skip(&ev, ew) != QSHPB_OK) return -1;
                 }
             }
-            if (rc != S23PB_END) return -1;
+            if (rc != QSHPB_END) return -1;
             if (msg_id == QSH_MSGID_SUID_EVENT && pay && plen > 0U) {
-                s23pb_reader sr;
-                s23pb_reader_init(&sr, pay, plen);
+                qshpb_reader sr;
+                qshpb_reader_init(&sr, pay, plen);
                 uint32_t sf = 0, sw = 0;
-                while ((rc = s23pb_next_field(&sr, &sf, &sw)) == S23PB_OK) {
-                    if (sf == 1U && sw == S23PB_WT_LEN) {
+                while ((rc = qshpb_next_field(&sr, &sf, &sw)) == QSHPB_OK) {
+                    if (sf == 1U && sw == QSHPB_WT_LEN) {
                         const uint8_t *dt = NULL; size_t dlen = 0;
-                        if (s23pb_get_bytes(&sr, sw, &dt, &dlen) != S23PB_OK) return -1;
+                        if (qshpb_get_bytes(&sr, sw, &dt, &dlen) != QSHPB_OK) return -1;
                         size_t cpy = (dlen < sizeof(out->suid_data_type) - 1U) ? dlen : (sizeof(out->suid_data_type) - 1U);
                         for (size_t k = 0; k < cpy; k++) out->suid_data_type[k] = (char)dt[k];
                         out->suid_data_type[cpy] = 0;
-                    } else if (sf == 2U && sw == S23PB_WT_LEN && !out->has_suid_resp) {
-                        s23pb_reader ssub;
-                        if (s23pb_get_submsg(&sr, sw, &ssub) != S23PB_OK) return -1;
+                    } else if (sf == 2U && sw == QSHPB_WT_LEN && !out->has_suid_resp) {
+                        qshpb_reader ssub;
+                        if (qshpb_get_submsg(&sr, sw, &ssub) != QSHPB_OK) return -1;
                         if (qsh_pb_parse_suid_msg(&ssub, &out->found_suid) != 0) return -1;
                         out->has_suid_resp = 1;
                     } else {
-                        if (s23pb_skip(&sr, sw) != S23PB_OK) return -1;
+                        if (qshpb_skip(&sr, sw) != QSHPB_OK) return -1;
                     }
                 }
             } else if (msg_id == QSH_MSGID_STD_SENSOR_EVENT && pay && plen > 0U) {
-                s23pb_reader dr;
-                s23pb_reader_init(&dr, pay, plen);
+                qshpb_reader dr;
+                qshpb_reader_init(&dr, pay, plen);
                 uint32_t df = 0, dw = 0;
-                while ((rc = s23pb_next_field(&dr, &df, &dw)) == S23PB_OK) {
-                    if (df == 1U && dw == S23PB_WT_LEN) {
+                while ((rc = qshpb_next_field(&dr, &df, &dw)) == QSHPB_OK) {
+                    if (df == 1U && dw == QSHPB_WT_LEN) {
                         /* Packed repeated float */
                         const uint8_t *fp = NULL; size_t flen = 0;
-                        if (s23pb_get_bytes(&dr, dw, &fp, &flen) != S23PB_OK) return -1;
+                        if (qshpb_get_bytes(&dr, dw, &fp, &flen) != QSHPB_OK) return -1;
                         size_t cnt = flen / 4U;
                         for (size_t k = 0; k < cnt && out->data_count < 4U; k++) {
-                            out->data[out->data_count++] = s23pb_f32_from_bits(qsh_rd32(fp + k * 4U));
+                            out->data[out->data_count++] = qshpb_f32_from_bits(qsh_rd32(fp + k * 4U));
                         }
                         out->has_sensor_data = 1;
-                    } else if (df == 1U && dw == S23PB_WT_I32) {
+                    } else if (df == 1U && dw == QSHPB_WT_I32) {
                         /* Unpacked repeated float */
                         uint32_t bits = 0;
-                        if (s23pb_get_fixed32(&dr, dw, &bits) != S23PB_OK) return -1;
-                        if (out->data_count < 4U) out->data[out->data_count++] = s23pb_f32_from_bits(bits);
+                        if (qshpb_get_fixed32(&dr, dw, &bits) != QSHPB_OK) return -1;
+                        if (out->data_count < 4U) out->data[out->data_count++] = qshpb_f32_from_bits(bits);
                         out->has_sensor_data = 1;
-                    } else if (df == 2U && dw == S23PB_WT_VARINT) {
+                    } else if (df == 2U && dw == QSHPB_WT_VARINT) {
                         uint64_t st = 0;
-                        if (s23pb_get_uint64(&dr, dw, &st) != S23PB_OK) return -1;
+                        if (qshpb_get_uint64(&dr, dw, &st) != QSHPB_OK) return -1;
                         out->accuracy = (uint32_t)st;
                     } else {
-                        if (s23pb_skip(&dr, dw) != S23PB_OK) return -1;
+                        if (qshpb_skip(&dr, dw) != QSHPB_OK) return -1;
                     }
                 }
             }
         } else {
-            if (s23pb_skip(&r, w) != S23PB_OK) return -1;
+            if (qshpb_skip(&r, w) != QSHPB_OK) return -1;
         }
     }
-    return (rc == S23PB_END) ? 0 : -1;
+    return (rc == QSHPB_END) ? 0 : -1;
 }
 
 #endif /* QSH_ALS_PROTO_H */

@@ -161,8 +161,7 @@ static inline void qcom_tftp_on_packet(QCOM_TFTP_SERVER *s, uint32_t dst_port,
     if (!s || !s->qrtr || !data || len < 2U) return;
     uint16_t op = (uint16_t)(((uint16_t)data[0] << 8) | data[1]);
 
-    int is_listen = (dst_port == QCOM_TFTP_LISTEN_PORT0 || dst_port == QCOM_TFTP_LISTEN_PORT1 ||
-                     dst_port == QCOM_TFTP_LISTEN_PORT2 || dst_port == QCOM_TFTP_LISTEN_PORT3);
+    int is_listen = (dst_port >= QCOM_TFTP_LISTEN_PORT0 && dst_port < QCOM_TFTP_PORT_MIN);
     if (is_listen && (op == 1U || op == 2U)) {
         /* Parse NUL-separated strings: filename, mode, [opt, val]... */
         const char *parts[16];

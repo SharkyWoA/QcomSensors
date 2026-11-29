@@ -14,7 +14,7 @@
  *       Feature: Same standard HUTRR39b sensor properties
  *       Input:   Sensor State, Sensor Event, Acceleration Axis X/Y/Z (0x0453..0x0455, milli-G)
  *   - Hardware Interrupts: TLMM Summary Shared Interrupt (GSIV 240) for FPC1020 + Hall Lid/Tablet
- *   - QSH/SEE Protobuf SUID lookup encoder (s23sns_pb.h) for "ambient_light" & "accel"
+ *   - QSH/SEE Protobuf SUID lookup encoder (qsh_pb.h) for "ambient_light" & "accel"
  *   - Proper WDM IRP_MJ_POWER (PoStartNextPowerIrp + PoCallDriver)
  */
 #include "win_hid_irq.h"
@@ -280,6 +280,7 @@ typedef struct _SENSOR_EXT {
     BOOLEAN        als_live;
     ULONG          als_live_cnt;
     volatile LONG  initial_sent;
+    volatile LONG  in_d3;
     BOOLEAN        started;
 } SENSOR_EXT;
 
@@ -289,9 +290,13 @@ extern VOID  SnsAdspStop(PVOID handle);
 
 static WINSHENG_KLOG g_SnsLog;
 static const WCHAR   g_SnsLogPath[] = L"\\??\\C:\\Users\\Public\\winsheng_sensors.log";
+static const WCHAR   g_SnsDiagPath[] = L"\\??\\D:\\WinShengDiag\\sns_live.log";
 
 WINSHENG_KLOG *SnsGetLog(void) { return &g_SnsLog; }
-void SnsFlushLog(void) { klog_flush(&g_SnsLog, g_SnsLogPath); }
+void SnsFlushLog(void) {
+    klog_flush(&g_SnsLog, g_SnsLogPath);
+    klog_flush(&g_SnsLog, g_SnsDiagPath);
+}
 
 static void fill_als_input(SENSOR_EXT *ext, ALS_INPUT *r);
 
@@ -302,6 +307,7 @@ void SnsNotifyLiveAlsLux(void *owner_ext, uint32_t lux, uint32_t acc) {
     __atomic_store_n(&ext->als_lux, lux, __ATOMIC_RELEASE);
     ext->als_live = TRUE;
     __atomic_fetch_add(&ext->als_live_cnt, 1U, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&ext->in_d3, __ATOMIC_ACQUIRE)) return;
     PIRP irp = hid_take_read(&ext->read, FALSE);
     if (irp) {
         if (irp->UserBuffer) {
@@ -414,6 +420,11 @@ static void sns_cleanup_hw(SENSOR_EXT *ext) {
 
 static NTSTATUS SensorPower(PDEVICE_OBJECT Dev, PIRP Irp) {
     HID_DEVICE_EXTENSION *h = (HID_DEVICE_EXTENSION *)Dev->DeviceExtension;
+    SENSOR_EXT *ext = get_ext(Dev);
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    if (sl->MinorFunction == IRP_MN_SET_POWER && sl->Parameters.Power.Type == DevicePowerState) {
+        __atomic_store_n(&ext->in_d3, (sl->Parameters.Power.State != PowerDeviceD0) ? 1 : 0, __ATOMIC_RELEASE);
+    }
     PoStartNextPowerIrp(Irp);
     IoSkipCurrentIrpStackLocation(Irp);
     return PoCallDriver(h->NextDeviceObject, Irp);
@@ -608,7 +619,7 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                     ext->fpc_irq_level    =  sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_FPC_IRQ);
 
                     {
-                        static const WCHAR cb_name[] = L"\\Callback\\WinShengHallState";
+                        static const WCHAR cb_name[] = L"\\Callback\\ShengHallState";
                         UNICODE_STRING u;
                         OBJECT_ATTRIBUTES oa;
                         RtlInitUnicodeString(&u, cb_name);
@@ -652,7 +663,7 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 ext->started = TRUE;
 
                 klog_reset(&g_SnsLog);
-                klog_str(&g_SnsLog, "=== WinQcomSensors v1.3.0-fastrpc (Real ADSP QSH ALS + 3D Accel + Hall Callback + FPC1020) ===\r\n");
+                klog_str(&g_SnsLog, "=== WinQcomSensors v2.1.0-sensorspd-fgets (Real ADSP QSH ALS + 3D Accel + Hall Callback + FPC1020) ===\r\n");
                 klog_str(&g_SnsLog, "TLMM_IRQ_CONNECT="); klog_hex32(&g_SnsLog, (uint32_t)irq_st);
                 klog_str(&g_SnsLog, " irqs_found="); klog_u32(&g_SnsLog, irq_found);
                 klog_str(&g_SnsLog, " hall_lid_closed="); klog_u32(&g_SnsLog, ext->hall_lid_closed ? 1U : 0U);

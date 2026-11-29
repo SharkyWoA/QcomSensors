@@ -182,4 +182,136 @@ static inline int qcom_fastrpc_parse_rsp(const uint8_t *data, uint32_t len, uint
     return 0;
 }
 
+/*
+ * Build remotectl_open(name, &out_handle, dlerr[128], 128, &dlerr_code)
+ * Matches quic/fastrpc/src/remotectl_stub.c (handle=0, mid=0, in=2, out=2).
+ * Upon DSP reply (rv==0), out_handle is at *(uint32_t *)(page_va + out0_off) and dlerr at +4.
+ */
+static inline int qcom_fastrpc_build_remotectl_open(
+    uint8_t *page_va, uint64_t page_pa, uint32_t seq, int32_t client_id, uint32_t pd,
+    const char *name, uint32_t *out0_off_ret, QCOM_FASTRPC_MSG *out_msg)
+{
+    if (!page_va || !page_pa || !name || !out_msg || (page_pa & (QCOM_FASTRPC_PAGE_SIZE - 1U)) != 0U) return -1;
+    uint32_t nlen = 0;
+    while (name[nlen] && nlen < 63U) nlen++;
+    nlen++; /* include NUL */
+    const uint32_t dlerr_len = 128U;
+
+    for (uint32_t i = 0; i < QCOM_FASTRPC_PAGE_SIZE; i++) page_va[i] = 0;
+
+    uint32_t metalen = qcom_fastrpc_meta_size(4U);
+    uint32_t off0 = qcom_fastrpc_align_up(metalen, QCOM_FASTRPC_ALIGN);
+    uint32_t off1 = qcom_fastrpc_align_up(off0 + 8U, QCOM_FASTRPC_ALIGN);
+    uint32_t off2 = qcom_fastrpc_align_up(off1 + nlen, QCOM_FASTRPC_ALIGN);
+    uint32_t off3 = qcom_fastrpc_align_up(off2 + 8U, QCOM_FASTRPC_ALIGN);
+    if (off3 + dlerr_len > QCOM_FASTRPC_PAGE_SIZE) return -1;
+
+    QCOM_FASTRPC_REMOTE_BUF *rpra = (QCOM_FASTRPC_REMOTE_BUF *)page_va;
+    QCOM_FASTRPC_INVOKE_BUF *list = (QCOM_FASTRPC_INVOKE_BUF *)(rpra + 4);
+    QCOM_FASTRPC_PHY_PAGE   *pgs  = (QCOM_FASTRPC_PHY_PAGE *)(list + 4);
+
+    rpra[0].pv = off0; rpra[0].len = 8U;         /* _primIn[2] = { nlen, dlerr_len } */
+    rpra[1].pv = off1; rpra[1].len = nlen;       /* name */
+    rpra[2].pv = off2; rpra[2].len = 8U;         /* _primROut[2] = { handle, dlerr } */
+    rpra[3].pv = off3; rpra[3].len = dlerr_len;  /* dlerror string */
+
+    uint64_t iova = (3ULL << 32) | (page_pa & 0xFFFFFFFFULL);
+    for (uint32_t i = 0; i < 4U; i++) {
+        list[i].num = 1U;
+        list[i].pgidx = i;
+        pgs[i].addr = iova;
+        pgs[i].size = QCOM_FASTRPC_PAGE_SIZE;
+    }
+
+    uint32_t *primIn = (uint32_t *)(page_va + off0);
+    primIn[0] = nlen;
+    primIn[1] = dlerr_len;
+    for (uint32_t i = 0; i < nlen; i++) page_va[off1 + i] = (uint8_t)name[i];
+
+    if (out0_off_ret) *out0_off_ret = off2;
+
+    out_msg->client_id = client_id;
+    out_msg->tid       = client_id;
+    out_msg->ctx       = ((uint64_t)(seq ? seq : 1U) << 16) | (uint64_t)(pd & 0x3U);
+    out_msg->handle    = 0U; /* _const_remotectl_handle = 0 */
+    out_msg->sc        = QCOM_FASTRPC_SCALARS(0U, 2U, 2U);
+    out_msg->addr      = iova;
+    out_msg->size      = QCOM_FASTRPC_PAGE_SIZE;
+    return 0;
+}
+
+/* Build 0-arg FastRPC invoke (used for adsp_listener_init2 mid=3 and adsp_default_listener_register mid=0). */
+static inline int qcom_fastrpc_build_invoke0(
+    uint8_t *page_va, uint64_t page_pa, uint32_t seq, int32_t client_id, uint32_t pd,
+    uint32_t handle, uint32_t mid, QCOM_FASTRPC_MSG *out_msg)
+{
+    if (!page_va || !page_pa || !out_msg || (page_pa & (QCOM_FASTRPC_PAGE_SIZE - 1U)) != 0U) return -1;
+    for (uint32_t i = 0; i < QCOM_FASTRPC_PAGE_SIZE; i++) page_va[i] = 0;
+    uint64_t iova = (3ULL << 32) | (page_pa & 0xFFFFFFFFULL);
+
+    out_msg->client_id = client_id;
+    out_msg->tid       = client_id;
+    out_msg->ctx       = ((uint64_t)(seq ? seq : 1U) << 16) | (uint64_t)(pd & 0x3U);
+    out_msg->handle    = handle;
+    out_msg->sc        = QCOM_FASTRPC_SCALARS(mid, 0U, 0U);
+    out_msg->addr      = iova;
+    out_msg->size      = QCOM_FASTRPC_PAGE_SIZE;
+    return 0;
+}
+
+/*
+ * Build adsp_listener_next2(prevCtx, prevResult, prevbufs[0], &ctx, &handle, &sc, bufs[1024], &bufsLenReq)
+ * Matches quic/fastrpc/src/adsp_listener_stub.c (mid=4, in=2, out=2).
+ */
+static inline int qcom_fastrpc_build_listener_next2(
+    uint8_t *page_va, uint64_t page_pa, uint32_t seq, int32_t client_id, uint32_t pd,
+    uint32_t h_lis, uint32_t prev_ctx, int32_t prev_res,
+    uint32_t *out0_off_ret, uint32_t *outbuf_off_ret, QCOM_FASTRPC_MSG *out_msg)
+{
+    if (!page_va || !page_pa || !out_msg || (page_pa & (QCOM_FASTRPC_PAGE_SIZE - 1U)) != 0U) return -1;
+    const uint32_t bufs_len = 1024U;
+    for (uint32_t i = 0; i < QCOM_FASTRPC_PAGE_SIZE; i++) page_va[i] = 0;
+
+    uint32_t metalen = qcom_fastrpc_meta_size(4U);
+    uint32_t off0 = qcom_fastrpc_align_up(metalen, QCOM_FASTRPC_ALIGN);
+    uint32_t off1 = qcom_fastrpc_align_up(off0 + 16U, QCOM_FASTRPC_ALIGN);
+    uint32_t off2 = qcom_fastrpc_align_up(off1 + 16U, QCOM_FASTRPC_ALIGN);
+    uint32_t off3 = qcom_fastrpc_align_up(off2 + 16U, QCOM_FASTRPC_ALIGN);
+    if (off3 + bufs_len > QCOM_FASTRPC_PAGE_SIZE) return -1;
+
+    QCOM_FASTRPC_REMOTE_BUF *rpra = (QCOM_FASTRPC_REMOTE_BUF *)page_va;
+    QCOM_FASTRPC_INVOKE_BUF *list = (QCOM_FASTRPC_INVOKE_BUF *)(rpra + 4);
+    QCOM_FASTRPC_PHY_PAGE   *pgs  = (QCOM_FASTRPC_PHY_PAGE *)(list + 4);
+
+    /* _primIn[4] = { prevCtx, prevResult, prevbufsLen=0, bufsLen=1024 } */
+    rpra[0].pv = off0; rpra[0].len = 16U;
+    rpra[1].pv = 0;    rpra[1].len = 0U;        /* empty prevbufs */
+    rpra[2].pv = off2; rpra[2].len = 16U;       /* _primROut[4] = { ctx, handle, sc, bufsLenReq } */
+    rpra[3].pv = off3; rpra[3].len = bufs_len;  /* bufs */
+
+    uint64_t iova = (3ULL << 32) | (page_pa & 0xFFFFFFFFULL);
+    list[0].num = 1U; list[0].pgidx = 0U; pgs[0].addr = iova; pgs[0].size = QCOM_FASTRPC_PAGE_SIZE;
+    list[1].num = 0U; list[1].pgidx = 1U; pgs[1].addr = 0;    pgs[1].size = 0;
+    list[2].num = 1U; list[2].pgidx = 2U; pgs[2].addr = iova; pgs[2].size = QCOM_FASTRPC_PAGE_SIZE;
+    list[3].num = 1U; list[3].pgidx = 3U; pgs[3].addr = iova; pgs[3].size = QCOM_FASTRPC_PAGE_SIZE;
+
+    uint32_t *primIn = (uint32_t *)(page_va + off0);
+    primIn[0] = prev_ctx;
+    primIn[1] = (uint32_t)prev_res;
+    primIn[2] = 0U;
+    primIn[3] = bufs_len;
+
+    if (out0_off_ret) *out0_off_ret = off2;
+    if (outbuf_off_ret) *outbuf_off_ret = off3;
+
+    out_msg->client_id = client_id;
+    out_msg->tid       = client_id;
+    out_msg->ctx       = ((uint64_t)(seq ? seq : 1U) << 16) | (uint64_t)(pd & 0x3U);
+    out_msg->handle    = h_lis;
+    out_msg->sc        = QCOM_FASTRPC_SCALARS(4U, 2U, 2U); /* mid=4 = next2 */
+    out_msg->addr      = iova;
+    out_msg->size      = QCOM_FASTRPC_PAGE_SIZE;
+    return 0;
+}
+
 #endif

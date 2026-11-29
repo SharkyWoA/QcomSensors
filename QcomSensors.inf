@@ -3,15 +3,15 @@ Signature   = "$WINDOWS NT$"
 Class       = HIDClass
 ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %ManufacturerName%
-DriverVer   = 01/01/2024,1.1.2.0
-CatalogFile = WinQcomSensors.cat
+DriverVer   = 11/29/2026,2.1.0.0
+CatalogFile = QcomSensors.cat
 PnpLockdown = 1
 
 [SourceDisksNames]
 1 = %ManufacturerName%
 
 [SourceDisksFiles]
-WinQcomSensors.sys = 1
+QcomSensors.sys = 1
 
 [DestinationDirs]
 DefaultDestDir = 13
@@ -20,24 +20,24 @@ DefaultDestDir = 13
 %ManufacturerName% = Standard,NTARM64
 
 [Standard.NTARM64]
-%DeviceDesc% = WinQcomSensors_Inst, ACPI\SHNG0004
+%DeviceDesc% = QcomSensors_Inst, ACPI\SHNG0004
 
-[WinQcomSensors_Inst.NT]
-CopyFiles = WinQcomSensors_Copy
+[QcomSensors_Inst.NT]
+CopyFiles = QcomSensors_Copy
 
-[WinQcomSensors_Copy]
-WinQcomSensors.sys
+[QcomSensors_Copy]
+QcomSensors.sys
 
-[WinQcomSensors_Inst.NT.Services]
-AddService = WinQcomSensors, 0x00000002, WinQcomSensors_Service
+[QcomSensors_Inst.NT.Services]
+AddService = QcomSensors, 0x00000002, QcomSensors_Service
 
-[WinQcomSensors_Service]
+[QcomSensors_Service]
 DisplayName    = %DeviceDesc%
 ServiceType    = 1
 StartType      = 3
 ErrorControl   = 1
-ServiceBinary  = %13%\WinQcomSensors.sys
+ServiceBinary  = %13%\QcomSensors.sys
 
 [Strings]
-ManufacturerName = "WinSheng"
+ManufacturerName = "Sheng"
 DeviceDesc       = "Qualcomm SSC Sensor Hub (HID ALS + Accelerometer + FPC1020 + Hall)"
