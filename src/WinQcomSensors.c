@@ -21,7 +21,7 @@
 #include "sm8550_mmio.h"
 #include "sm8550_tlmm.h"
 #include "winsheng_klog.h"
-#include "../ref_s23sensors/s23sns_pb.h"
+#include "qsh_pb.h"
 
 #define SNS_VENDOR_ID               0x2717U /* Xiaomi */
 #define SNS_PRODUCT_ID              0x5854U /* Sheng Sensors */
@@ -233,27 +233,6 @@ static const HID_DESCRIPTOR g_SnsHidDesc = {
     { { 0x22, (USHORT)sizeof(g_SnsReportDesc) } }
 };
 
-static size_t sns_encode_suid_req(uint8_t *out, size_t cap, const char *data_type) {
-    uint8_t inner[64];
-    s23pb_writer iw;
-    s23pb_writer_init(&iw, inner, sizeof(inner));
-    size_t len = 0;
-    while (data_type[len]) len++;
-    s23pb_put_bytes(&iw, 1U, (const uint8_t *)data_type, len);
-    s23pb_put_bool(&iw, 2U, 1);
-
-    s23pb_writer ow;
-    s23pb_writer_init(&ow, out, cap);
-    size_t m = 0;
-    s23pb_submsg_begin(&ow, 1U, &m);
-    s23pb_put_fixed64(&ow, 1U, 0xABABABABABABABABULL);
-    s23pb_put_fixed64(&ow, 2U, 0xABABABABABABABABULL);
-    s23pb_submsg_end(&ow, m);
-    s23pb_put_uint64(&ow, 2U, 512U);
-    s23pb_put_bytes(&ow, 4U, inner, iw.pos);
-    return (ow.err == S23PB_OK) ? ow.pos : 0U;
-}
-
 typedef struct __attribute__((packed)) _SNS_FEATURE {
     uint8_t  report_id;      /* 1 or 2 */
     uint8_t  conn_type;      /* 1 = PC Integrated */
@@ -296,12 +275,43 @@ typedef struct _SENSOR_EXT {
     BOOLEAN        hall_lid_closed;
     BOOLEAN        hall_tablet_mode;
     BOOLEAN        fpc_irq_level;
+    PCALLBACK_OBJECT hall_cb_obj;
+    PVOID          adsp_ctx;
+    BOOLEAN        als_live;
+    ULONG          als_live_cnt;
     volatile LONG  initial_sent;
     BOOLEAN        started;
 } SENSOR_EXT;
 
+extern PVOID SnsAdspStart(void *owner_ext, PDEVICE_OBJECT pdo, ULONG vec, KIRQL irql,
+                          ULONG mode, KAFFINITY aff, BOOLEAN share, NTSTATUS *irq_st_out);
+extern VOID  SnsAdspStop(PVOID handle);
+
 static WINSHENG_KLOG g_SnsLog;
 static const WCHAR   g_SnsLogPath[] = L"\\??\\C:\\Users\\Public\\winsheng_sensors.log";
+
+WINSHENG_KLOG *SnsGetLog(void) { return &g_SnsLog; }
+void SnsFlushLog(void) { klog_flush(&g_SnsLog, g_SnsLogPath); }
+
+static void fill_als_input(SENSOR_EXT *ext, ALS_INPUT *r);
+
+void SnsNotifyLiveAlsLux(void *owner_ext, uint32_t lux, uint32_t acc) {
+    (void)acc;
+    SENSOR_EXT *ext = (SENSOR_EXT *)owner_ext;
+    if (!ext || !ext->started) return;
+    __atomic_store_n(&ext->als_lux, lux, __ATOMIC_RELEASE);
+    ext->als_live = TRUE;
+    __atomic_fetch_add(&ext->als_live_cnt, 1U, __ATOMIC_RELAXED);
+    PIRP irp = hid_take_read(&ext->read, FALSE);
+    if (irp) {
+        if (irp->UserBuffer) {
+            ALS_INPUT r;
+            fill_als_input(ext, &r);
+            for (size_t i = 0; i < sizeof(r); i++) ((uint8_t *)irp->UserBuffer)[i] = ((uint8_t *)&r)[i];
+        }
+        hid_complete_irp(irp, STATUS_SUCCESS, sizeof(ALS_INPUT));
+    }
+}
 
 static SENSOR_EXT *get_ext(PDEVICE_OBJECT Dev) {
     HID_DEVICE_EXTENSION *h = (HID_DEVICE_EXTENSION *)Dev->DeviceExtension;
@@ -331,6 +341,12 @@ static VOID SnsIrqDpc(PKDPC Dpc, PVOID Ctx, PVOID A1, PVOID A2) {
     ext->hall_lid_closed  = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_LID);
     ext->hall_tablet_mode = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_TABLET);
     ext->fpc_irq_level    =  sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_FPC_IRQ);
+
+    /* Broadcast interrupt-driven Hall lid/tablet state to WinNanosicKeyboard (ZERO polling) */
+    if (ext->hall_cb_obj) {
+        ULONG mask = (ext->hall_lid_closed ? 1U : 0U) | (ext->hall_tablet_mode ? 2U : 0U);
+        ExNotifyCallback(ext->hall_cb_obj, (PVOID)(uintptr_t)mask, NULL);
+    }
 
     PIRP irp = hid_take_read(&ext->read, FALSE);
     if (irp) {
@@ -370,18 +386,26 @@ static BOOLEAN SnsIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
 
 static void sns_cleanup_hw(SENSOR_EXT *ext) {
     ext->started = FALSE;
+    if (ext->adsp_ctx) {
+        SnsAdspStop(ext->adsp_ctx);
+        ext->adsp_ctx = NULL;
+    }
     if (ext->tlmm_va) {
         sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_FPC_IRQ, 1U, FALSE);
         sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_HALL_LID, 3U, FALSE);
         sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_HALL_TABLET, 3U, FALSE);
     }
     if (ext->irq_obj) {
-        IO_DISCONNECT_INTERRUPT_PARAMETERS d = { CONNECT_LINE_BASED, { ext->irq_obj } };
+        IO_DISCONNECT_INTERRUPT_PARAMETERS d = { CONNECT_FULLY_SPECIFIED, { ext->irq_obj } };
         IoDisconnectInterruptEx(&d);
         ext->irq_obj = NULL;
     }
     PIRP pending = hid_take_read(&ext->read, TRUE);
     if (pending) hid_complete_irp(pending, STATUS_CANCELLED, 0);
+    if (ext->hall_cb_obj) {
+        ObDereferenceObject(ext->hall_cb_obj);
+        ext->hall_cb_obj = NULL;
+    }
     if (ext->tlmm_va) {
         MmUnmapIoSpace((PVOID)ext->tlmm_va, SM8550_SZ_TLMM);
         ext->tlmm_va = NULL;
@@ -511,12 +535,41 @@ static NTSTATUS SensorInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
     return st;
 }
 
+/* Minimal Windows ARM64 CM_RESOURCE_LIST parser for IRP_MN_START_DEVICE Translated resources */
+typedef struct __attribute__((packed)) _CM_PARTIAL_DESC_MIN {
+    uint8_t  Type;
+    uint8_t  ShareDisposition;
+    uint16_t Flags;
+    union {
+        struct { uint32_t Level; uint32_t Vector; uint64_t Affinity; } Interrupt;
+        uint8_t Raw[16];
+    } u;
+} CM_PARTIAL_DESC_MIN;
+_Static_assert(sizeof(CM_PARTIAL_DESC_MIN) == 20, "CM_PARTIAL_RESOURCE_DESCRIPTOR size");
+
+typedef struct __attribute__((packed)) _CM_FULL_DESC_MIN {
+    uint32_t InterfaceType;
+    uint32_t BusNumber;
+    uint16_t Version;
+    uint16_t Revision;
+    uint32_t Count;
+    CM_PARTIAL_DESC_MIN Descs[1];
+} CM_FULL_DESC_MIN;
+
+typedef struct __attribute__((packed)) _CM_RES_LIST_MIN {
+    uint32_t Count;
+    CM_FULL_DESC_MIN List[1];
+} CM_RES_LIST_MIN;
+
 static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
     SENSOR_EXT *ext = get_ext(Dev);
     HID_DEVICE_EXTENSION *h = (HID_DEVICE_EXTENSION *)Dev->DeviceExtension;
-    UCHAR minor = IoGetCurrentIrpStackLocation(Irp)->MinorFunction;
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    UCHAR minor = sl->MinorFunction;
 
     if (minor == IRP_MN_START_DEVICE) {
+        /* Capture Translated resource list (StartDevice.AllocatedResourcesTranslated = Argument2!) */
+        const CM_RES_LIST_MIN *trans = (const CM_RES_LIST_MIN *)sl->Parameters.Others.Argument2;
         NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
         if (IoForwardIrpSynchronously(h->NextDeviceObject, Irp)) {
             st = Irp->IoStatus.Status;
@@ -525,7 +578,21 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 PHYSICAL_ADDRESS pa; pa.QuadPart = (LONGLONG)SM8550_PA_TLMM;
                 ext->tlmm_va = MmMapIoSpace(pa, SM8550_SZ_TLMM, MmNonCached);
 
+                /* Extract Interrupt #0 (TLMM 0xF0) and Interrupt #1 (IPCC 0x105) from Translated resources */
+                CM_PARTIAL_DESC_MIN irqs[2];
+                ULONG irq_found = 0;
+                if (trans && trans->Count >= 1U) {
+                    ULONG cnt = trans->List[0].Count;
+                    if (cnt > 16U) cnt = 16U;
+                    for (ULONG i = 0; i < cnt && irq_found < 2U; i++) {
+                        if (trans->List[0].Descs[i].Type == 2U /* CmResourceTypeInterrupt */) {
+                            irqs[irq_found++] = trans->List[0].Descs[i];
+                        }
+                    }
+                }
+
                 NTSTATUS irq_st = STATUS_UNSUCCESSFUL;
+                NTSTATUS ipcc_irq_st = STATUS_NOT_SUPPORTED;
                 if (ext->tlmm_va) {
                     sm8550_gpio_cfg(ext->tlmm_va, SHENG_GPIO_HALL_LID, 0U, 0U, TLMM_PULL_UP, FALSE);
                     sm8550_gpio_cfg(ext->tlmm_va, SHENG_GPIO_HALL_TABLET, 0U, 0U, TLMM_PULL_UP, FALSE);
@@ -540,13 +607,39 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                     ext->hall_tablet_mode = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_TABLET);
                     ext->fpc_irq_level    =  sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_FPC_IRQ);
 
+                    {
+                        static const WCHAR cb_name[] = L"\\Callback\\WinShengHallState";
+                        UNICODE_STRING u;
+                        OBJECT_ATTRIBUTES oa;
+                        RtlInitUnicodeString(&u, cb_name);
+                        InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+                        if (NT_SUCCESS(ExCreateCallback(&ext->hall_cb_obj, &oa, TRUE, TRUE)) && ext->hall_cb_obj) {
+                            ULONG mask = (ext->hall_lid_closed ? 1U : 0U) | (ext->hall_tablet_mode ? 2U : 0U);
+                            ExNotifyCallback(ext->hall_cb_obj, (PVOID)(uintptr_t)mask, NULL);
+                        }
+                    }
+
                     IO_CONNECT_INTERRUPT_PARAMETERS p;
                     for (size_t i = 0; i < sizeof(p); i++) ((uint8_t *)&p)[i] = 0;
-                    p.Version = CONNECT_LINE_BASED;
-                    p.LineBased.PhysicalDeviceObject = h->PhysicalDeviceObject;
-                    p.LineBased.InterruptObject = &ext->irq_obj;
-                    p.LineBased.ServiceRoutine = SnsIsr;
-                    p.LineBased.ServiceContext = ext;
+                    if (irq_found >= 1U) {
+                        p.Version = CONNECT_FULLY_SPECIFIED;
+                        p.FullySpecified.PhysicalDeviceObject = h->PhysicalDeviceObject;
+                        p.FullySpecified.InterruptObject = &ext->irq_obj;
+                        p.FullySpecified.ServiceRoutine = SnsIsr;
+                        p.FullySpecified.ServiceContext = ext;
+                        p.FullySpecified.SynchronizeIrql = (KIRQL)irqs[0].u.Interrupt.Level;
+                        p.FullySpecified.ShareVector = (irqs[0].ShareDisposition == 3U) ? TRUE : FALSE;
+                        p.FullySpecified.Vector = irqs[0].u.Interrupt.Vector;
+                        p.FullySpecified.Irql = (KIRQL)irqs[0].u.Interrupt.Level;
+                        p.FullySpecified.InterruptMode = (irqs[0].Flags & 1U) ? 1U : 0U;
+                        p.FullySpecified.ProcessorEnableMask = (KAFFINITY)irqs[0].u.Interrupt.Affinity;
+                    } else {
+                        p.Version = CONNECT_LINE_BASED;
+                        p.LineBased.PhysicalDeviceObject = h->PhysicalDeviceObject;
+                        p.LineBased.InterruptObject = &ext->irq_obj;
+                        p.LineBased.ServiceRoutine = SnsIsr;
+                        p.LineBased.ServiceContext = ext;
+                    }
                     irq_st = IoConnectInterruptEx(&p);
                     if (NT_SUCCESS(irq_st)) {
                         sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_FPC_IRQ, 1U, TRUE);
@@ -554,23 +647,32 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                         sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_HALL_TABLET, 3U, TRUE);
                     }
                 }
+
                 hid_enable_read(&ext->read);
                 ext->started = TRUE;
 
                 klog_reset(&g_SnsLog);
-                klog_str(&g_SnsLog, "=== WinQcomSensors v1.0.10.0 (HUTRR39b HID ALS + 3D Accel + FPC1020 + Hall) ===\r\n");
+                klog_str(&g_SnsLog, "=== WinQcomSensors v1.3.0-fastrpc (Real ADSP QSH ALS + 3D Accel + Hall Callback + FPC1020) ===\r\n");
                 klog_str(&g_SnsLog, "TLMM_IRQ_CONNECT="); klog_hex32(&g_SnsLog, (uint32_t)irq_st);
+                klog_str(&g_SnsLog, " irqs_found="); klog_u32(&g_SnsLog, irq_found);
                 klog_str(&g_SnsLog, " hall_lid_closed="); klog_u32(&g_SnsLog, ext->hall_lid_closed ? 1U : 0U);
                 klog_str(&g_SnsLog, " hall_tablet="); klog_u32(&g_SnsLog, ext->hall_tablet_mode ? 1U : 0U);
                 klog_str(&g_SnsLog, " fpc_irq="); klog_u32(&g_SnsLog, ext->fpc_irq_level ? 1U : 0U);
                 klog_nl(&g_SnsLog);
-                uint8_t pb_als[96], pb_acc[96];
-                size_t als_len = sns_encode_suid_req(pb_als, sizeof(pb_als), "ambient_light");
-                size_t acc_len = sns_encode_suid_req(pb_acc, sizeof(pb_acc), "accel");
-                klog_str(&g_SnsLog, "HUTRR39B: desc_bytes="); klog_u32(&g_SnsLog, (uint32_t)sizeof(g_SnsReportDesc));
-                klog_str(&g_SnsLog, " als_lux="); klog_u32(&g_SnsLog, ext->als_lux);
-                klog_str(&g_SnsLog, " qsh_pb_als="); klog_u32(&g_SnsLog, (uint32_t)als_len);
-                klog_str(&g_SnsLog, " qsh_pb_acc="); klog_u32(&g_SnsLog, (uint32_t)acc_len);
+
+                /* Launch 100% interrupt-driven ADSP PIL + GLink IPCRTR + QRTR servreg_locator + QSH ALS! */
+                if (irq_found >= 2U) {
+                    ext->adsp_ctx = SnsAdspStart(
+                        ext, h->PhysicalDeviceObject,
+                        irqs[1].u.Interrupt.Vector,
+                        (KIRQL)irqs[1].u.Interrupt.Level,
+                        (irqs[1].Flags & 1U) ? 1U : 0U,
+                        (KAFFINITY)irqs[1].u.Interrupt.Affinity,
+                        (irqs[1].ShareDisposition == 3U) ? TRUE : FALSE,
+                        &ipcc_irq_st);
+                }
+                klog_str(&g_SnsLog, "IPCC_IRQ_CONNECT="); klog_hex32(&g_SnsLog, (uint32_t)ipcc_irq_st);
+                klog_str(&g_SnsLog, " HUTRR39B_desc="); klog_u32(&g_SnsLog, (uint32_t)sizeof(g_SnsReportDesc));
                 klog_nl(&g_SnsLog);
                 klog_flush(&g_SnsLog, g_SnsLogPath);
             }
