@@ -653,6 +653,7 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                     }
                     irq_st = IoConnectInterruptEx(&p);
                     if (NT_SUCCESS(irq_st)) {
+                        (void)sm8550_tlmm_mask_stray_irqs(ext->tlmm_va, NULL, NULL);
                         sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_FPC_IRQ, 1U, TRUE);
                         sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_HALL_LID, 3U, TRUE);
                         sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_HALL_TABLET, 3U, TRUE);
