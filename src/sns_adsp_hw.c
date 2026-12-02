@@ -65,6 +65,8 @@ typedef struct _SNS_ADSP_CTX {
     PKINTERRUPT     ipcc_irq_obj;
     KDPC            ipcc_dpc;
     KEVENT          ipcc_evt;
+    PCALLBACK_OBJECT owner_cb_obj;
+    PVOID           owner_cb_reg;
     volatile LONG   ev_bits;
     volatile LONG   stop_req;
     ULONG           ipcc_irq_cnt;
@@ -373,9 +375,14 @@ static BOOLEAN read_whole_file(const WCHAR *path, uint8_t *buf, ULONG cap, ULONG
     return total > 0U;
 }
 
-static void build_fw_path(WCHAR *dst, const WCHAR *base, const WCHAR *ext, int seg_idx) {
+static const WCHAR *const g_AdspFwDirs[] = {
+    L"\\??\\C:\\Windows\\System32\\drivers\\sheng_adsp\\",
+    L"\\??\\C:\\Windows\\System32\\drivers\\WinShengFw\\fw_adsp\\",
+    L"\\??\\C:\\Windows\\System32\\drivers\\s23audio\\fw\\"
+};
+
+static void build_fw_path_in(WCHAR *dst, const WCHAR *dir, const WCHAR *base, const WCHAR *ext, int seg_idx) {
     size_t p = 0;
-    static const WCHAR dir[] = L"\\??\\C:\\Windows\\System32\\drivers\\WinShengFw\\fw_adsp\\";
     for (size_t i = 0; dir[i]; i++) dst[p++] = dir[i];
     for (size_t i = 0; base[i]; i++) dst[p++] = base[i];
     dst[p++] = L'.';
@@ -387,6 +394,13 @@ static void build_fw_path(WCHAR *dst, const WCHAR *base, const WCHAR *ext, int s
         dst[p++] = (WCHAR)(L'0' + (seg_idx % 10));
     }
     dst[p] = 0;
+}
+
+static const WCHAR *g_ResolvedAdspDir = NULL;
+
+static void build_fw_path(WCHAR *dst, const WCHAR *base, const WCHAR *ext, int seg_idx) {
+    const WCHAR *dir = g_ResolvedAdspDir ? g_ResolvedAdspDir : g_AdspFwDirs[0];
+    build_fw_path_in(dst, dir, base, ext, seg_idx);
 }
 
 static void copy_to_io64(volatile uint8_t *dst, const uint8_t *src, size_t n) {
@@ -416,12 +430,20 @@ static BOOLEAN pil_boot_split_elf(const WCHAR *imgName, uint32_t pasId, uint64_t
     if (scm_x0) *scm_x0 = 0;
     if (scm_x1) *scm_x1 = 0;
     WCHAR path[160];
-    build_fw_path(path, imgName, L"mdt", -1);
     uint8_t *mdt = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 65536U, SNS_POOL_TAG);
     if (!mdt) { if (fail_stage) *fail_stage = 1; return FALSE; }
     ULONG mdtLen = 0;
-    if (!read_whole_file(path, mdt, 65536U, &mdtLen) || mdtLen < 52U ||
-        mdt[0] != 0x7FU || mdt[1] != 'E' || mdt[2] != 'L' || mdt[3] != 'F') {
+    BOOLEAN found = FALSE;
+    for (size_t d = 0; d < sizeof(g_AdspFwDirs) / sizeof(g_AdspFwDirs[0]); d++) {
+        build_fw_path_in(path, g_AdspFwDirs[d], imgName, L"mdt", -1);
+        if (read_whole_file(path, mdt, 65536U, &mdtLen) && mdtLen >= 52U &&
+            mdt[0] == 0x7FU && mdt[1] == 'E' && mdt[2] == 'L' && mdt[3] == 'F') {
+            g_ResolvedAdspDir = g_AdspFwDirs[d];
+            found = TRUE;
+            break;
+        }
+    }
+    if (!found) {
         if (fail_stage) *fail_stage = 2;
         if (scm_x1) *scm_x1 = mdtLen;
         ExFreePoolWithTag(mdt, SNS_POOL_TAG);
@@ -658,7 +680,8 @@ static const char *const g_FsStrip[] = {
 };
 static const WCHAR *const g_FsRoots[] = {
     L"\\??\\C:\\Windows\\System32\\drivers\\sheng_persist\\",
-    L"\\??\\C:\\Windows\\System32\\drivers\\sheng_adsp\\"
+    L"\\??\\C:\\Windows\\System32\\drivers\\sheng_adsp\\",
+    L"\\??\\C:\\Windows\\System32\\drivers\\s23audio\\fw\\"
 };
 static const WCHAR *const g_FsSubs[] = {
     L"", L"sensors", L"sensors\\config", L"sensors\\registry", L"sensors\\registry\\registry", L"rfs", L"hlos_rfs"
@@ -1073,10 +1096,9 @@ static void service_smp2p(SNS_ADSP_CTX *c, uint32_t *slave_val_out) {
     if (slave_val_out) *slave_val_out = val;
     if ((val & (1U << 2)) && !c->handed_over) {
         c->handed_over = TRUE;
-        if (c->placed_proxy_votes) {
-            c->placed_proxy_votes = FALSE;
-            rpmh_vote_adsp(c, FALSE); /* release only our own proxy votes on handover */
-        }
+        /* Keep ADSP proxy rail votes (lcx/lmx) latched just like QcomAudio; never write
+         * lcx=0/lmx=0 via unlocked APPS RSC DRV2 TCS0 while GPU/BT/Camera share TCS0. */
+        c->placed_proxy_votes = FALSE;
     }
 }
 
@@ -1162,6 +1184,15 @@ static VOID SnsAdspThread(PVOID Ctx) {
     if (p2p_out) {
         qcom_smp2p_init_out(&c->smp2p, (volatile uint32_t *)p2p_out, 0, SMEM_REMOTE_ADSP);
         (void)qcom_smp2p_add_entry(&c->smp2p, "master-kernel");
+    }
+
+    if (already_up) {
+        /* ADSP & SMEM GLink FIFO (items 478/479/480) are already live and owned by QcomAudio.
+         * Never zero desc[0..3] or share raw SMEM ring pointers across two independent drivers! */
+        klog_str(lg, "ADSP_INIT: ADSP already owned by QcomAudio; yielding SMEM GLink (Hall+FPC stay active)\r\n");
+        SnsFlushLog();
+        PsTerminateSystemThread(STATUS_SUCCESS);
+        return;
     }
 
     if (!already_up) {
@@ -1302,6 +1333,21 @@ static VOID SnsAdspThread(PVOID Ctx) {
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+static VOID NTAPI SnsAdspOwnerCb(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
+    SNS_ADSP_CTX *c = (SNS_ADSP_CTX *)CallbackContext;
+    (void)Argument2;
+    if (!c || (uintptr_t)Argument1 == 0U) return;
+    /* QcomAudio is claiming exclusive SMEM GLink ownership for 6-speaker AudioReach playback:
+     * cleanly stop our ADSP worker so two drivers never fight over SMEM items 478/479/480! */
+    __atomic_store_n(&c->stop_req, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&c->ev_bits, EV_STOP, __ATOMIC_RELEASE);
+    if (c->ipcc_va) {
+        wr32(c->ipcc_va, QCOM_IPCC_RECV_DISABLE, qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P));
+        wr32(c->ipcc_va, QCOM_IPCC_RECV_DISABLE, qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP));
+    }
+    KeSetEvent(&c->ipcc_evt, IO_NO_INCREMENT, FALSE);
+}
+
 PVOID SnsAdspStart(void *owner_ext, PDEVICE_OBJECT pdo, ULONG vec, KIRQL irql,
                    ULONG mode, KAFFINITY aff, BOOLEAN share, NTSTATUS *irq_st_out) {
     SNS_ADSP_CTX *c = (SNS_ADSP_CTX *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(SNS_ADSP_CTX), SNS_POOL_TAG);
@@ -1310,6 +1356,17 @@ PVOID SnsAdspStart(void *owner_ext, PDEVICE_OBJECT pdo, ULONG vec, KIRQL irql,
     c->owner_ext = owner_ext;
     KeInitializeDpc(&c->ipcc_dpc, SnsIpccDpc, c);
     KeInitializeEvent(&c->ipcc_evt, SynchronizationEvent, FALSE);
+
+    /* Register SMEM GLink ownership handover listener for QcomAudio */
+    {
+        UNICODE_STRING cbName;
+        OBJECT_ATTRIBUTES oa;
+        RtlInitUnicodeString(&cbName, L"\\Callback\\WinShengAdspOwner");
+        InitializeObjectAttributes(&oa, &cbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&c->owner_cb_obj, &oa, TRUE, TRUE)) && c->owner_cb_obj) {
+            c->owner_cb_reg = ExRegisterCallback(c->owner_cb_obj, SnsAdspOwnerCb, c);
+        }
+    }
 
     /* Connect IPCC GIC_SPI 229 (GSIV 0x105) via CONNECT_FULLY_SPECIFIED */
     IO_CONNECT_INTERRUPT_PARAMETERS p;
@@ -1346,6 +1403,14 @@ VOID SnsAdspStop(PVOID handle) {
         KeWaitForSingleObject(c->thread_obj, Executive, KernelMode, FALSE, NULL);
         ObfDereferenceObject(c->thread_obj);
         c->thread_obj = NULL;
+    }
+    if (c->owner_cb_reg) {
+        ExUnregisterCallback(c->owner_cb_reg);
+        c->owner_cb_reg = NULL;
+    }
+    if (c->owner_cb_obj) {
+        ObfDereferenceObject(c->owner_cb_obj);
+        c->owner_cb_obj = NULL;
     }
     if (c->ipcc_irq_obj) {
         IO_DISCONNECT_INTERRUPT_PARAMETERS d = { CONNECT_FULLY_SPECIFIED, { c->ipcc_irq_obj } };

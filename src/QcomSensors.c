@@ -274,6 +274,7 @@ typedef struct _SENSOR_EXT {
     ULONG          hall_tablet_irqs;
     BOOLEAN        hall_lid_closed;
     BOOLEAN        hall_tablet_mode;
+    ULONG          last_hall_mask;
     BOOLEAN        fpc_irq_level;
     PCALLBACK_OBJECT hall_cb_obj;
     PVOID          adsp_ctx;
@@ -348,9 +349,11 @@ static VOID SnsIrqDpc(PKDPC Dpc, PVOID Ctx, PVOID A1, PVOID A2) {
     ext->hall_tablet_mode = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_TABLET);
     ext->fpc_irq_level    =  sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_FPC_IRQ);
 
-    /* Broadcast interrupt-driven Hall lid/tablet state to WinNanosicKeyboard (ZERO polling) */
-    if (ext->hall_cb_obj) {
-        ULONG mask = (ext->hall_lid_closed ? 1U : 0U) | (ext->hall_tablet_mode ? 2U : 0U);
+    /* Broadcast interrupt-driven Hall lid/tablet state ONLY when Hall mask actually changed
+     * (prevents FPC1020 fingerprint IRQs from spamming NanosicKeyboard with 4x redundant I2C writes) */
+    ULONG mask = (ext->hall_lid_closed ? 1U : 0U) | (ext->hall_tablet_mode ? 2U : 0U);
+    if (ext->hall_cb_obj && mask != ext->last_hall_mask) {
+        ext->last_hall_mask = mask;
         ExNotifyCallback(ext->hall_cb_obj, (PVOID)(uintptr_t)mask, NULL);
     }
 
@@ -572,6 +575,32 @@ typedef struct __attribute__((packed)) _CM_RES_LIST_MIN {
     CM_FULL_DESC_MIN List[1];
 } CM_RES_LIST_MIN;
 
+static BOOLEAN sns_adsp_pil_opted_in(void) {
+    /*
+     * Unconditional ADSP PIL boot at startup without SM8550 ADSP compute-cb SMMU IOVA
+     * mapping + sleepmon/PMIC_GLINK/FastRPC causes ADSP/TZ to trigger a zero-BSOD
+     * full-SoC hardware reset ~20s after boot (verified via single-variable driver bisect).
+     * Keep Hall Lid/Tablet, FPC1020, and HID ALS/Accel 100% active by default, and reserve
+     * ADSP exclusively for QcomAudio lazy-boot unless explicitly opted in for bring-up.
+     */
+    static const WCHAR opt_path[] = L"\\??\\C:\\WinSheng\\sensors_adsp_pil.enable";
+    UNICODE_STRING u;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK isb;
+    HANDLE fh = NULL;
+    RtlInitUnicodeString(&u, opt_path);
+    InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    NTSTATUS st = ZwCreateFile(&fh, 0x00100080U /* FILE_READ_ATTRIBUTES | SYNCHRONIZE */,
+                               &oa, &isb, NULL, 0,
+                               7U /* R|W|D */, 1U /* FILE_OPEN */,
+                               0x20U /* FILE_SYNCHRONOUS_IO_NONALERT */, NULL, 0);
+    if (NT_SUCCESS(st) && fh) {
+        ZwClose(fh);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
     SENSOR_EXT *ext = get_ext(Dev);
     HID_DEVICE_EXTENSION *h = (HID_DEVICE_EXTENSION *)Dev->DeviceExtension;
@@ -609,14 +638,16 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                     sm8550_gpio_cfg(ext->tlmm_va, SHENG_GPIO_HALL_TABLET, 0U, 0U, TLMM_PULL_UP, FALSE);
                     sm8550_gpio_cfg(ext->tlmm_va, SHENG_GPIO_FPC_IRQ, 0U, 0U, TLMM_PULL_DOWN, FALSE);
                     sm8550_gpio_cfg(ext->tlmm_va, SHENG_GPIO_FPC_RESET, 0U, 0U, TLMM_PULL_NONE, TRUE);
-                    sm8550_gpio_write(ext->tlmm_va, SHENG_GPIO_FPC_RESET, TRUE);
-                    KeStallExecutionProcessor(1000);
+                    /* Mainline sheng.dts: fpc1020_reset_reset=LOW, fpc1020_reset_active=HIGH (active-low RST_N) */
                     sm8550_gpio_write(ext->tlmm_va, SHENG_GPIO_FPC_RESET, FALSE);
+                    KeStallExecutionProcessor(3000);
+                    sm8550_gpio_write(ext->tlmm_va, SHENG_GPIO_FPC_RESET, TRUE);
                     KeStallExecutionProcessor(1000);
 
                     ext->hall_lid_closed  = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_LID);
                     ext->hall_tablet_mode = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_TABLET);
                     ext->fpc_irq_level    =  sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_FPC_IRQ);
+                    ext->last_hall_mask   = (ext->hall_lid_closed ? 1U : 0U) | (ext->hall_tablet_mode ? 2U : 0U);
 
                     {
                         static const WCHAR cb_name[] = L"\\Callback\\ShengHallState";
@@ -664,7 +695,7 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 ext->started = TRUE;
 
                 klog_reset(&g_SnsLog);
-                klog_str(&g_SnsLog, "=== WinQcomSensors v2.1.0-sensorspd-fgets (Real ADSP QSH ALS + 3D Accel + Hall Callback + FPC1020) ===\r\n");
+                klog_str(&g_SnsLog, "=== WinQcomSensors v2.2.1 (TLMM Hall Callback + FPC1020 + HUTRR39b HID ALS/Accel; ADSP PIL opt-in) ===\r\n");
                 klog_str(&g_SnsLog, "TLMM_IRQ_CONNECT="); klog_hex32(&g_SnsLog, (uint32_t)irq_st);
                 klog_str(&g_SnsLog, " irqs_found="); klog_u32(&g_SnsLog, irq_found);
                 klog_str(&g_SnsLog, " hall_lid_closed="); klog_u32(&g_SnsLog, ext->hall_lid_closed ? 1U : 0U);
@@ -672,8 +703,8 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 klog_str(&g_SnsLog, " fpc_irq="); klog_u32(&g_SnsLog, ext->fpc_irq_level ? 1U : 0U);
                 klog_nl(&g_SnsLog);
 
-                /* Launch 100% interrupt-driven ADSP PIL + GLink IPCRTR + QRTR servreg_locator + QSH ALS! */
-                if (irq_found >= 2U) {
+                /* Gate ADSP PIL behind explicit opt-in until compute-cb SMMU + sleepmon/FastRPC is complete */
+                if (irq_found >= 2U && sns_adsp_pil_opted_in()) {
                     ext->adsp_ctx = SnsAdspStart(
                         ext, h->PhysicalDeviceObject,
                         irqs[1].u.Interrupt.Vector,
@@ -682,8 +713,10 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                         (KAFFINITY)irqs[1].u.Interrupt.Affinity,
                         (irqs[1].ShareDisposition == 3U) ? TRUE : FALSE,
                         &ipcc_irq_st);
+                    klog_str(&g_SnsLog, "IPCC_IRQ_CONNECT="); klog_hex32(&g_SnsLog, (uint32_t)ipcc_irq_st);
+                } else {
+                    klog_str(&g_SnsLog, "ADSP_PIL=deferred(opt-in=0;Hall+FPC1020+HID_active)");
                 }
-                klog_str(&g_SnsLog, "IPCC_IRQ_CONNECT="); klog_hex32(&g_SnsLog, (uint32_t)ipcc_irq_st);
                 klog_str(&g_SnsLog, " HUTRR39B_desc="); klog_u32(&g_SnsLog, (uint32_t)sizeof(g_SnsReportDesc));
                 klog_nl(&g_SnsLog);
                 klog_flush(&g_SnsLog, g_SnsLogPath);
