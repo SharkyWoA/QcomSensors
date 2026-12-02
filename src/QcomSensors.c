@@ -262,6 +262,7 @@ typedef struct __attribute__((packed)) _ACCEL_INPUT {
 
 typedef struct _SENSOR_EXT {
     volatile void *tlmm_va;
+    volatile void *gicd_va;
     PKINTERRUPT    irq_obj;
     KDPC           irq_dpc;
     HID_READ_SLOT  read;
@@ -389,8 +390,11 @@ static BOOLEAN SnsIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
         __atomic_fetch_add(&ext->hall_tablet_irqs, 1U, __ATOMIC_RELAXED);
         handled = TRUE;
     }
-    if (handled) KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
-    return handled;
+    if (handled) {
+        KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
+        return TRUE;
+    }
+    return sm8550_tlmm_isr_defend_stray(ext->tlmm_va, NULL, NULL, NULL);
 }
 
 static void sns_cleanup_hw(SENSOR_EXT *ext) {
@@ -415,6 +419,10 @@ static void sns_cleanup_hw(SENSOR_EXT *ext) {
         ObDereferenceObject(ext->hall_cb_obj);
         ext->hall_cb_obj = NULL;
     }
+    if (ext->gicd_va) {
+        MmUnmapIoSpace((PVOID)ext->gicd_va, SM8550_SZ_GICD);
+        ext->gicd_va = NULL;
+    }
     if (ext->tlmm_va) {
         MmUnmapIoSpace((PVOID)ext->tlmm_va, SM8550_SZ_TLMM);
         ext->tlmm_va = NULL;
@@ -426,7 +434,15 @@ static NTSTATUS SensorPower(PDEVICE_OBJECT Dev, PIRP Irp) {
     SENSOR_EXT *ext = get_ext(Dev);
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     if (sl->MinorFunction == IRP_MN_SET_POWER && sl->Parameters.Power.Type == DevicePowerState) {
-        __atomic_store_n(&ext->in_d3, (sl->Parameters.Power.State != PowerDeviceD0) ? 1 : 0, __ATOMIC_RELEASE);
+        BOOLEAN entering_d3 = (sl->Parameters.Power.State != PowerDeviceD0);
+        __atomic_store_n(&ext->in_d3, entering_d3 ? 1 : 0, __ATOMIC_RELEASE);
+        if (!entering_d3 && ext->started && ext->tlmm_va && ext->gicd_va && ext->irq_obj) {
+            uint32_t gen = 1U;
+            if (sm8550_gic_spi_state(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY, &gen, NULL, NULL) && gen == 0U) {
+                (void)sm8550_tlmm_mask_stray_irqs(ext->tlmm_va, NULL, NULL);
+                sm8550_gic_spi_reenable(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY);
+            }
+        }
     }
     PoStartNextPowerIrp(Irp);
     IoSkipCurrentIrpStackLocation(Irp);
@@ -617,6 +633,8 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 KeInitializeDpc(&ext->irq_dpc, SnsIrqDpc, ext);
                 PHYSICAL_ADDRESS pa; pa.QuadPart = (LONGLONG)SM8550_PA_TLMM;
                 ext->tlmm_va = MmMapIoSpace(pa, SM8550_SZ_TLMM, MmNonCached);
+                PHYSICAL_ADDRESS gicd_pa; gicd_pa.QuadPart = (LONGLONG)SM8550_PA_GICD;
+                ext->gicd_va = MmMapIoSpace(gicd_pa, SM8550_SZ_GICD, MmNonCached);
 
                 /* Extract Interrupt #0 (TLMM 0xF0) and Interrupt #1 (IPCC 0x105) from Translated resources */
                 CM_PARTIAL_DESC_MIN irqs[2];
@@ -695,7 +713,7 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 ext->started = TRUE;
 
                 klog_reset(&g_SnsLog);
-                klog_str(&g_SnsLog, "=== WinQcomSensors v2.2.1 (TLMM Hall Callback + FPC1020 + HUTRR39b HID ALS/Accel; ADSP PIL opt-in) ===\r\n");
+                klog_str(&g_SnsLog, "=== WinQcomSensors v2.2.2 (TLMM Hall+FPC1020+ISR Stray Defend+GIC240 SelfHeal+HUTRR39b) ===\r\n");
                 klog_str(&g_SnsLog, "TLMM_IRQ_CONNECT="); klog_hex32(&g_SnsLog, (uint32_t)irq_st);
                 klog_str(&g_SnsLog, " irqs_found="); klog_u32(&g_SnsLog, irq_found);
                 klog_str(&g_SnsLog, " hall_lid_closed="); klog_u32(&g_SnsLog, ext->hall_lid_closed ? 1U : 0U);
