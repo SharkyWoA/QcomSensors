@@ -436,12 +436,25 @@ static NTSTATUS SensorPower(PDEVICE_OBJECT Dev, PIRP Irp) {
     if (sl->MinorFunction == IRP_MN_SET_POWER && sl->Parameters.Power.Type == DevicePowerState) {
         BOOLEAN entering_d3 = (sl->Parameters.Power.State != PowerDeviceD0);
         __atomic_store_n(&ext->in_d3, entering_d3 ? 1 : 0, __ATOMIC_RELEASE);
-        if (!entering_d3 && ext->started && ext->tlmm_va && ext->gicd_va && ext->irq_obj) {
-            uint32_t gen = 1U;
-            if (sm8550_gic_spi_state(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY, &gen, NULL, NULL) && gen == 0U) {
+        if (ext->started && ext->gicd_va) {
+            SM8550_GIC_SPI_INFO gi;
+            (void)sm8550_gic_spi_info(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY, &gi);
+            BOOLEAN healed = FALSE;
+            if (!entering_d3 && ext->tlmm_va && ext->irq_obj &&
+                (gi.en == 0U || (gi.en == 1U && gi.pend == 1U && gi.act == 0U))) {
                 (void)sm8550_tlmm_mask_stray_irqs(ext->tlmm_va, NULL, NULL);
-                sm8550_gic_spi_reenable(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY);
+                sm8550_gic_spi_heal_stuck(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY, 0x80U);
+                healed = TRUE;
             }
+            klog_str(&g_SnsLog, entering_d3 ? "SNS_PWR=D3 gic=" : "SNS_PWR=D0 gic=");
+            klog_u32(&g_SnsLog, gi.en); klog_str(&g_SnsLog, "/");
+            klog_u32(&g_SnsLog, gi.pend); klog_str(&g_SnsLog, "/");
+            klog_u32(&g_SnsLog, gi.act);
+            klog_str(&g_SnsLog, " pr="); klog_hex32(&g_SnsLog, gi.prio);
+            klog_str(&g_SnsLog, " rt="); klog_hex32(&g_SnsLog, (uint32_t)(gi.irouter & 0xFFFFFFFFULL));
+            if (healed) klog_str(&g_SnsLog, " HEALED");
+            klog_nl(&g_SnsLog);
+            klog_flush(&g_SnsLog, g_SnsLogPath);
         }
     }
     PoStartNextPowerIrp(Irp);
@@ -713,7 +726,7 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 ext->started = TRUE;
 
                 klog_reset(&g_SnsLog);
-                klog_str(&g_SnsLog, "=== WinQcomSensors v2.2.2 (TLMM Hall+FPC1020+ISR Stray Defend+GIC240 SelfHeal+HUTRR39b) ===\r\n");
+                klog_str(&g_SnsLog, "=== WinQcomSensors v2.2.3 (TLMM Hall+FPC1020+ISR Stray Defend+GIC240 Stuck SelfHeal+HUTRR39b) ===\r\n");
                 klog_str(&g_SnsLog, "TLMM_IRQ_CONNECT="); klog_hex32(&g_SnsLog, (uint32_t)irq_st);
                 klog_str(&g_SnsLog, " irqs_found="); klog_u32(&g_SnsLog, irq_found);
                 klog_str(&g_SnsLog, " hall_lid_closed="); klog_u32(&g_SnsLog, ext->hall_lid_closed ? 1U : 0U);
