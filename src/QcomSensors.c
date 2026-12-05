@@ -278,6 +278,9 @@ typedef struct _SENSOR_EXT {
     ULONG          last_hall_mask;
     BOOLEAN        fpc_irq_level;
     PCALLBACK_OBJECT hall_cb_obj;
+    PCALLBACK_OBJECT als_lux_cb_obj;
+    PVOID          als_lux_cb_reg;
+    PCALLBACK_OBJECT als_req_cb_obj;
     PVOID          adsp_ctx;
     BOOLEAN        als_live;
     ULONG          als_live_cnt;
@@ -318,6 +321,22 @@ void SnsNotifyLiveAlsLux(void *owner_ext, uint32_t lux, uint32_t acc) {
             for (size_t i = 0; i < sizeof(r); i++) ((uint8_t *)irp->UserBuffer)[i] = ((uint8_t *)&r)[i];
         }
         hid_complete_irp(irp, STATUS_SUCCESS, sizeof(ALS_INPUT));
+    }
+}
+
+static VOID NTAPI SnsLiveAlsLuxCb(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
+    SENSOR_EXT *ext = (SENSOR_EXT *)CallbackContext;
+    if (!ext || !ext->started) return;
+    uint32_t lux = (uint32_t)(uintptr_t)Argument1;
+    uint32_t acc = (uint32_t)(uintptr_t)Argument2;
+    BOOLEAN first = !ext->als_live;
+    SnsNotifyLiveAlsLux(ext, lux, acc);
+    if (first || ext->als_live_cnt <= 4U) {
+        klog_str(&g_SnsLog, "ALS_IPC_LIVE: lux="); klog_u32(&g_SnsLog, lux);
+        klog_str(&g_SnsLog, " acc="); klog_u32(&g_SnsLog, acc);
+        klog_str(&g_SnsLog, " cnt="); klog_u32(&g_SnsLog, ext->als_live_cnt);
+        klog_nl(&g_SnsLog);
+        SnsFlushLog();
     }
 }
 
@@ -415,6 +434,18 @@ static void sns_cleanup_hw(SENSOR_EXT *ext) {
     }
     PIRP pending = hid_take_read(&ext->read, TRUE);
     if (pending) hid_complete_irp(pending, STATUS_CANCELLED, 0);
+    if (ext->als_lux_cb_reg) {
+        ExUnregisterCallback(ext->als_lux_cb_reg);
+        ext->als_lux_cb_reg = NULL;
+    }
+    if (ext->als_lux_cb_obj) {
+        ObDereferenceObject(ext->als_lux_cb_obj);
+        ext->als_lux_cb_obj = NULL;
+    }
+    if (ext->als_req_cb_obj) {
+        ObDereferenceObject(ext->als_req_cb_obj);
+        ext->als_req_cb_obj = NULL;
+    }
     if (ext->hall_cb_obj) {
         ObDereferenceObject(ext->hall_cb_obj);
         ext->hall_cb_obj = NULL;
@@ -725,8 +756,26 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 hid_enable_read(&ext->read);
                 ext->started = TRUE;
 
+                /* Subscribe to shared ADSP QSH ALS lux stream published by QcomAudio (ZERO duplicate ADSP boot!) */
+                {
+                    static const WCHAR als_cb_name[]  = L"\\Callback\\WinShengAlsLux";
+                    static const WCHAR als_req_name[] = L"\\Callback\\WinShengAlsReq";
+                    UNICODE_STRING uAls, uReq;
+                    OBJECT_ATTRIBUTES oaAls, oaReq;
+                    RtlInitUnicodeString(&uAls, als_cb_name);
+                    InitializeObjectAttributes(&oaAls, &uAls, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+                    if (NT_SUCCESS(ExCreateCallback(&ext->als_lux_cb_obj, &oaAls, TRUE, TRUE)) && ext->als_lux_cb_obj) {
+                        ext->als_lux_cb_reg = ExRegisterCallback(ext->als_lux_cb_obj, SnsLiveAlsLuxCb, ext);
+                    }
+                    RtlInitUnicodeString(&uReq, als_req_name);
+                    InitializeObjectAttributes(&oaReq, &uReq, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+                    if (NT_SUCCESS(ExCreateCallback(&ext->als_req_cb_obj, &oaReq, TRUE, TRUE)) && ext->als_req_cb_obj) {
+                        ExNotifyCallback(ext->als_req_cb_obj, NULL, NULL);
+                    }
+                }
+
                 klog_reset(&g_SnsLog);
-                klog_str(&g_SnsLog, "=== WinQcomSensors v2.2.3 (TLMM Hall+FPC1020+ISR Stray Defend+GIC240 Stuck SelfHeal+HUTRR39b) ===\r\n");
+                klog_str(&g_SnsLog, "=== WinQcomSensors v2.2.4 (TLMM Hall+FPC1020+SharedADSP-ALS-IPC+HUTRR39b) ===\r\n");
                 klog_str(&g_SnsLog, "TLMM_IRQ_CONNECT="); klog_hex32(&g_SnsLog, (uint32_t)irq_st);
                 klog_str(&g_SnsLog, " irqs_found="); klog_u32(&g_SnsLog, irq_found);
                 klog_str(&g_SnsLog, " hall_lid_closed="); klog_u32(&g_SnsLog, ext->hall_lid_closed ? 1U : 0U);
