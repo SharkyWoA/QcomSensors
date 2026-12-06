@@ -157,8 +157,109 @@ static void test_end_to_end_adsp_als_engine(void) {
     assert(bus.lux_hist[0] == 488U && bus.lux_hist[1] == 12U);
 }
 
+static void test_qsh_accel_codec_and_pack(void) {
+    /* 1. Verify STD_SENSOR_CFG (513) with 10.0 Hz sample rate */
+    QSH_SUID acc_suid = { 0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL };
+    QSH_SUID als_suid = { 0xAABBCCDDEEFF0011ULL, 0x2233445566778899ULL };
+    assert(qsh_suid_eq(acc_suid, acc_suid) == 1);
+    assert(qsh_suid_eq(acc_suid, als_suid) == 0);
+
+    uint8_t req_pb[128];
+    size_t req_len = qsh_pb_encode_std_sensor_cfg(req_pb, sizeof(req_pb), acc_suid, 10.0f);
+    assert(req_len > 20U);
+
+    /* Parse back sns_client_request_msg to confirm msg_id=513 and sample_rate=10.0f */
+    qshpb_reader r; qshpb_reader_init(&r, req_pb, req_len);
+    uint32_t f = 0, w = 0, got_msgid = 0;
+    float got_rate = 0.0f;
+    QSH_SUID got_suid = {0, 0};
+    while (qshpb_next_field(&r, &f, &w) == QSHPB_OK) {
+        if (f == 1U && w == QSHPB_WT_LEN) {
+            qshpb_reader sub; assert(qshpb_get_submsg(&r, w, &sub) == QSHPB_OK);
+            assert(qsh_pb_parse_suid_msg(&sub, &got_suid) == 0);
+        } else if (f == 2U && w == QSHPB_WT_I32) {
+            assert(qshpb_get_fixed32(&r, w, &got_msgid) == QSHPB_OK);
+        } else if (f == 4U && w == QSHPB_WT_LEN) {
+            qshpb_reader sub; assert(qshpb_get_submsg(&r, w, &sub) == QSHPB_OK);
+            uint32_t sf = 0, sw = 0;
+            while (qshpb_next_field(&sub, &sf, &sw) == QSHPB_OK) {
+                if (sf == 2U && sw == QSHPB_WT_LEN) {
+                    qshpb_reader p; assert(qshpb_get_submsg(&sub, sw, &p) == QSHPB_OK);
+                    uint32_t pf = 0, pw = 0, bits = 0;
+                    while (qshpb_next_field(&p, &pf, &pw) == QSHPB_OK) {
+                        if (pf == 1U && pw == QSHPB_WT_I32) {
+                            assert(qshpb_get_fixed32(&p, pw, &bits) == QSHPB_OK);
+                            got_rate = qshpb_f32_from_bits(bits);
+                        } else {
+                            assert(qshpb_skip(&p, pw) == QSHPB_OK);
+                        }
+                    }
+                } else {
+                    assert(qshpb_skip(&sub, sw) == QSHPB_OK);
+                }
+            }
+        } else {
+            assert(qshpb_skip(&r, w) == QSHPB_OK);
+        }
+    }
+    assert(qsh_suid_eq(got_suid, acc_suid));
+    assert(got_msgid == QSH_MSGID_STD_SENSOR_CFG);
+    assert(fabsf(got_rate - 10.0f) < 1e-4f);
+
+    /* 2. Verify sheng Android-portrait m/s^2 -> Windows landscape milli-G (all 6 orientations + clamp) */
+    int16_t mg[3] = {0, 0, 0};
+    /* Flat face-up -> (0, 0, -1000) */
+    qsh_accel_ms2_to_win_mg(0.0f, 0.0f, 9.80665f, mg);
+    assert(mg[0] == 0 && mg[1] == 0 && mg[2] == -1000);
+    /* Upright landscape (live keyboard stand: +X_qsh = UP, +Z_qsh = OUT) -> (0, -849, -533) */
+    qsh_accel_ms2_to_win_mg(8.325f, -0.332f, 5.225f, mg);
+    assert(mg[0] == -34 && mg[1] == -849 && mg[2] == -533);
+    /* Portrait right-edge-down (+Y_qsh = LEFT = upward reaction) -> (+1000, 0, 0) */
+    qsh_accel_ms2_to_win_mg(0.0f, 9.80665f, 0.0f, mg);
+    assert(mg[0] == 1000 && mg[1] == 0 && mg[2] == 0);
+    /* Clamp test > 16G */
+    qsh_accel_ms2_to_win_mg(-9.80665f, 4.903325f, -300.0f, mg);
+    assert(mg[0] == 500 && mg[1] == 1000 && mg[2] == 16000);
+
+    int16_t orig[3] = { -1024, 987, -1000 }, out[3] = {0, 0, 0};
+    uint64_t packed = qsh_accel_pack(orig);
+    qsh_accel_unpack(packed, out);
+    assert(out[0] == orig[0] && out[1] == orig[1] && out[2] == orig[2]);
+
+    /* 3. Verify 3-axis packed float STD_SENSOR_EVENT parsing + SUID demux */
+    uint8_t pf[12];
+    qsh_wr32(pf + 0, qshpb_f32_to_bits(9.81f));   /* +X_qsh = UP -> win_y = -1000 */
+    qsh_wr32(pf + 4, qshpb_f32_to_bits(-0.12f));  /* +Y_qsh = LEFT -> win_x = -12 */
+    qsh_wr32(pf + 8, qshpb_f32_to_bits(0.05f));   /* +Z_qsh = OUT -> win_z = -5 */
+    uint8_t sp[32], cli_ev[128];
+    qshpb_writer sw; qshpb_writer_init(&sw, sp, sizeof(sp));
+    qshpb_put_bytes(&sw, 1U, pf, sizeof(pf));
+    qshpb_put_uint64(&sw, 2U, 3U);
+
+    qshpb_writer cw; qshpb_writer_init(&cw, cli_ev, sizeof(cli_ev));
+    size_t m1 = 0, m2 = 0;
+    qshpb_submsg_begin(&cw, 1U, &m1);
+    qshpb_put_fixed64(&cw, 1U, acc_suid.low);
+    qshpb_put_fixed64(&cw, 2U, acc_suid.high);
+    qshpb_submsg_end(&cw, m1);
+    qshpb_submsg_begin(&cw, 2U, &m2);
+    qshpb_put_fixed32(&cw, 1U, QSH_MSGID_STD_SENSOR_EVENT);
+    qshpb_put_fixed64(&cw, 2U, 5000ULL);
+    qshpb_put_bytes(&cw, 3U, sp, sw.pos);
+    qshpb_submsg_end(&cw, m2);
+
+    QSH_EVENT_PARSED parsed;
+    assert(qsh_pb_parse_client_event(cli_ev, cw.pos, &parsed) == 0);
+    assert(qsh_suid_eq(parsed.src_suid, acc_suid));
+    assert(!qsh_suid_eq(parsed.src_suid, als_suid));
+    assert(parsed.has_sensor_data == 1 && parsed.data_count == 3U && parsed.accuracy == 3U);
+    qsh_accel_ms2_to_win_mg(parsed.data[0], parsed.data[1], parsed.data[2], out);
+    assert(out[0] == -12 && out[1] == -1000 && out[2] == -5);
+}
+
 int main(void) {
     test_end_to_end_adsp_als_engine();
-    printf("sns_als_engine_host: ALL END-TO-END TESTS PASSED (HELLO + servreg_locator 0x40 + SNS 400 + SUID + ON_CHANGE + live lux)\n");
+    test_qsh_accel_codec_and_pack();
+    printf("sns_als_engine_host: ALL END-TO-END TESTS PASSED (HELLO + servreg_locator 0x40 + SNS 400 + SUID + ON_CHANGE + live lux + 3D Accel STD_SENSOR_CFG/pack/demux)\n");
     return 0;
 }

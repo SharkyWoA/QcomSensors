@@ -173,6 +173,50 @@ static inline size_t qsh_pb_encode_on_change_enable(uint8_t *out, size_t cap, QS
     return qsh_pb_encode_client_req(out, cap, sensor_suid, QSH_MSGID_STD_ON_CHANGE_CFG, NULL, 0U);
 }
 
+/* Encode SNS_STD_SENSOR_MSGID_SNS_STD_SENSOR_CONFIG (513): required float sample_rate = 1 */
+static inline size_t qsh_pb_encode_std_sensor_cfg(uint8_t *out, size_t cap,
+                                                  QSH_SUID sensor_suid, float sample_rate_hz) {
+    uint8_t inner[16];
+    qshpb_writer iw;
+    qshpb_writer_init(&iw, inner, sizeof(inner));
+    qshpb_put_fixed32(&iw, 1U, qshpb_f32_to_bits(sample_rate_hz));
+    if (iw.err != QSHPB_OK) return 0U;
+    return qsh_pb_encode_client_req(out, cap, sensor_suid, QSH_MSGID_STD_SENSOR_CFG, inner, iw.pos);
+}
+
+static inline int qsh_suid_eq(QSH_SUID a, QSH_SUID b) {
+    return (a.low == b.low) && (a.high == b.high);
+}
+
+static inline int16_t qsh_clamp_accel_mg(float v) {
+    if (v > 16000.0f) return 16000;
+    if (v < -16000.0f) return -16000;
+    return (v >= 0.0f) ? (int16_t)(v + 0.5f) : (int16_t)(v - 0.5f);
+}
+
+/* Convert Xiaomi Pad 6S Pro (sheng) QSH proper acceleration (m/s^2, calibrated Android
+ * portrait frame: +X_qsh = landscape UP, +Y_qsh = landscape LEFT, +Z_qsh = out of screen)
+ * to Windows Landscape HID 3D Accelerometer gravity vector (milli-G: +X = right, +Y = up,
+ * +Z = out of screen; upright landscape = (0, -1000, 0), flat face-up = (0, 0, -1000)). */
+static inline void qsh_accel_ms2_to_win_mg(float ax_ms2, float ay_ms2, float az_ms2, int16_t out_mg[3]) {
+    const float scale = 1000.0f / 9.80665f;
+    out_mg[0] = qsh_clamp_accel_mg( ay_ms2 * scale);
+    out_mg[1] = qsh_clamp_accel_mg(-ax_ms2 * scale);
+    out_mg[2] = qsh_clamp_accel_mg(-az_ms2 * scale);
+}
+
+static inline uint64_t qsh_accel_pack(const int16_t mg[3]) {
+    return ((uint64_t)(uint16_t)mg[0]) |
+           (((uint64_t)(uint16_t)mg[1]) << 16) |
+           (((uint64_t)(uint16_t)mg[2]) << 32);
+}
+
+static inline void qsh_accel_unpack(uint64_t packed, int16_t out_mg[3]) {
+    out_mg[0] = (int16_t)(uint16_t)(packed & 0xFFFFU);
+    out_mg[1] = (int16_t)(uint16_t)((packed >> 16) & 0xFFFFU);
+    out_mg[2] = (int16_t)(uint16_t)((packed >> 32) & 0xFFFFU);
+}
+
 /* Wrap serialized sns_client_request_msg in QMI SNS_CLIENT_REQ_V01 (0x0020) TLV 0x01 */
 static inline size_t qsh_qmi_encode_sns_req(uint8_t *out, size_t cap, uint16_t txn_id,
                                             const uint8_t *pb, uint16_t pb_len) {
