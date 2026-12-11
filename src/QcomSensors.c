@@ -568,7 +568,8 @@ static NTSTATUS SensorPower(PDEVICE_OBJECT Dev, PIRP Irp) {
             klog_str(&g_SnsLog, " rt="); klog_hex32(&g_SnsLog, (uint32_t)(gi.irouter & 0xFFFFFFFFULL));
             if (healed) klog_str(&g_SnsLog, " HEALED");
             klog_nl(&g_SnsLog);
-            klog_flush(&g_SnsLog, g_SnsLogPath);
+            /* Never perform synchronous ZwCreateFile/ZwWriteFile I/O inside IRP_MN_SET_POWER
+             * (risk of elevated IRQL bugcheck or storage-D3 deadlock during S0ix suspend/resume). */
         }
     }
     PoStartNextPowerIrp(Irp);
