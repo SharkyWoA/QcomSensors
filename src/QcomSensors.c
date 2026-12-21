@@ -283,6 +283,8 @@ typedef struct _SENSOR_EXT {
     PCALLBACK_OBJECT als_lux_cb_obj;
     PVOID          als_lux_cb_reg;
     PCALLBACK_OBJECT als_req_cb_obj;
+    PCALLBACK_OBJECT als_ctl_cb_obj;
+    volatile LONG  als_host_enabled;
     PCALLBACK_OBJECT acc_cb_obj;
     PVOID          acc_cb_reg;
     PCALLBACK_OBJECT acc_req_cb_obj;
@@ -332,9 +334,25 @@ void SnsNotifyLiveAlsLux(void *owner_ext, uint32_t lux, uint32_t acc) {
     }
 }
 
+static BOOLEAN sns_als_feature_wants_enabled(const SNS_FEATURE *f) {
+    /* 1-based HID HUTRR39b logical indices in g_SnsReportDesc:
+     *   report_state: 1=No Events, 4=Wake On No Events -> OFF; 2/3/5/6 -> ON
+     *   power_state:  5=D3 Sleep, 6=D4 Power Off -> OFF; 1..4 -> ON */
+    if (!f) return TRUE;
+    if (f->report_state == 1U || f->report_state == 4U) return FALSE;
+    if (f->power_state == 5U || f->power_state == 6U) return FALSE;
+    return TRUE;
+}
+
 static VOID NTAPI SnsLiveAlsLuxCb(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
     SENSOR_EXT *ext = (SENSOR_EXT *)CallbackContext;
     if (!ext || !ext->started) return;
+    if (__atomic_load_n(&ext->als_host_enabled, __ATOMIC_ACQUIRE) == 0) {
+        if (ext->als_ctl_cb_obj) {
+            ExNotifyCallback(ext->als_ctl_cb_obj, (PVOID)0, NULL);
+        }
+        return;
+    }
     uint32_t lux = (uint32_t)(uintptr_t)Argument1;
     uint32_t acc = (uint32_t)(uintptr_t)Argument2;
     BOOLEAN first = !ext->als_live;
@@ -517,6 +535,10 @@ static void sns_cleanup_hw(SENSOR_EXT *ext) {
         ObDereferenceObject(ext->als_req_cb_obj);
         ext->als_req_cb_obj = NULL;
     }
+    if (ext->als_ctl_cb_obj) {
+        ObDereferenceObject(ext->als_ctl_cb_obj);
+        ext->als_ctl_cb_obj = NULL;
+    }
     if (ext->acc_cb_reg) {
         ExUnregisterCallback(ext->acc_cb_reg);
         ext->acc_cb_reg = NULL;
@@ -648,6 +670,21 @@ static NTSTATUS SensorInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
         dst->report_id = (pkt->reportId == 2U) ? 2U : 1U;
         dst->conn_type = SNS_CONN_INTEGRATED;
         dst->sensor_state = SNS_STATE_READY;
+        if (dst->report_id == 1U) {
+            LONG want = sns_als_feature_wants_enabled(dst) ? 1L : 0L;
+            LONG prev = __atomic_exchange_n(&ext->als_host_enabled, want, __ATOMIC_ACQ_REL);
+            if (prev != want) {
+                klog_str(&g_SnsLog, "ALS_SET_FEATURE: rep="); klog_u32(&g_SnsLog, dst->report_state);
+                klog_str(&g_SnsLog, " pwr="); klog_u32(&g_SnsLog, dst->power_state);
+                klog_str(&g_SnsLog, " intv="); klog_u32(&g_SnsLog, dst->interval_ms);
+                klog_str(&g_SnsLog, " en="); klog_u32(&g_SnsLog, (uint32_t)want);
+                klog_nl(&g_SnsLog);
+                if (KeGetCurrentIrql() == PASSIVE_LEVEL) SnsFlushLog();
+                if (ext->als_ctl_cb_obj) {
+                    ExNotifyCallback(ext->als_ctl_cb_obj, (PVOID)(uintptr_t)want, NULL);
+                }
+            }
+        }
         info = sizeof(SNS_FEATURE);
         break;
     }
@@ -851,14 +888,21 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 {
                     static const WCHAR als_cb_name[]  = L"\\Callback\\WinShengAlsLux";
                     static const WCHAR als_req_name[] = L"\\Callback\\WinShengAlsReq";
+                    static const WCHAR als_ctl_name[] = L"\\Callback\\WinShengAlsCtl";
                     static const WCHAR acc_cb_name[]  = L"\\Callback\\WinShengAccel";
                     static const WCHAR acc_req_name[] = L"\\Callback\\WinShengAccelReq";
-                    UNICODE_STRING uAls, uReq, uAcc, uAccReq;
-                    OBJECT_ATTRIBUTES oaAls, oaReq, oaAcc, oaAccReq;
+                    UNICODE_STRING uAls, uReq, uCtl, uAcc, uAccReq;
+                    OBJECT_ATTRIBUTES oaAls, oaReq, oaCtl, oaAcc, oaAccReq;
                     RtlInitUnicodeString(&uAls, als_cb_name);
                     InitializeObjectAttributes(&oaAls, &uAls, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
                     if (NT_SUCCESS(ExCreateCallback(&ext->als_lux_cb_obj, &oaAls, TRUE, TRUE)) && ext->als_lux_cb_obj) {
                         ext->als_lux_cb_reg = ExRegisterCallback(ext->als_lux_cb_obj, SnsLiveAlsLuxCb, ext);
+                    }
+                    RtlInitUnicodeString(&uCtl, als_ctl_name);
+                    InitializeObjectAttributes(&oaCtl, &uCtl, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+                    if (NT_SUCCESS(ExCreateCallback(&ext->als_ctl_cb_obj, &oaCtl, TRUE, TRUE)) && ext->als_ctl_cb_obj) {
+                        LONG en = __atomic_load_n(&ext->als_host_enabled, __ATOMIC_ACQUIRE);
+                        ExNotifyCallback(ext->als_ctl_cb_obj, (PVOID)(uintptr_t)en, NULL);
                     }
                     RtlInitUnicodeString(&uReq, als_req_name);
                     InitializeObjectAttributes(&oaReq, &uReq, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
@@ -878,7 +922,7 @@ static NTSTATUS SensorPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 }
 
                 klog_reset(&g_SnsLog);
-                klog_str(&g_SnsLog, "=== WinQcomSensors v2.2.5 (TLMM Hall+FPC1020+SharedADSP-ALS+Accel-IPC+HUTRR39b) ===\r\n");
+                klog_str(&g_SnsLog, "=== WinQcomSensors v2.2.7 (TLMM Hall+FPC1020+SharedADSP-ALS+Accel-IPC+HUTRR39b) ===\r\n");
                 klog_str(&g_SnsLog, "TLMM_IRQ_CONNECT="); klog_hex32(&g_SnsLog, (uint32_t)irq_st);
                 klog_str(&g_SnsLog, " irqs_found="); klog_u32(&g_SnsLog, irq_found);
                 klog_str(&g_SnsLog, " hall_lid_closed="); klog_u32(&g_SnsLog, ext->hall_lid_closed ? 1U : 0U);
@@ -928,6 +972,7 @@ static NTSTATUS SensorAddDevice(PDRIVER_OBJECT Drv, PDEVICE_OBJECT Fdo) {
     ext->als_feat.sensor_state = SNS_STATE_READY;
     ext->als_feat.interval_ms  = 200U;
     ext->als_feat.sensitivity  = 5U;
+    ext->als_host_enabled      = 1L;
 
     ext->acc_feat              = ext->als_feat;
     ext->acc_feat.report_id    = 2U;
