@@ -679,7 +679,6 @@ static NTSTATUS SensorInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
                 klog_str(&g_SnsLog, " intv="); klog_u32(&g_SnsLog, dst->interval_ms);
                 klog_str(&g_SnsLog, " en="); klog_u32(&g_SnsLog, (uint32_t)want);
                 klog_nl(&g_SnsLog);
-                if (KeGetCurrentIrql() == PASSIVE_LEVEL) SnsFlushLog();
                 if (ext->als_ctl_cb_obj) {
                     ExNotifyCallback(ext->als_ctl_cb_obj, (PVOID)(uintptr_t)want, NULL);
                 }
